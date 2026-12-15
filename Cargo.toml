@@ -1,0 +1,39 @@
+[package]
+name = "arualis"
+version = "0.1.0"
+edition = "2021"
+description = "Real-time high-resolution constant-Q 3D audio visualizer and autonomous cinematic music director in Rust & wgpu"
+
+[dependencies]
+# Windowing & GPU rendering
+winit = "0.30"
+wgpu = "24"
+pollster = "0.4"
+bytemuck = { version = "1.21", features = ["derive"] }
+glam = "0.29"
+
+# Immediate-mode HUD & Math Inspector UI
+egui = "0.31"
+egui-winit = "0.31"
+egui-wgpu = "0.31"
+
+# Audio output & multi-format decoding
+cpal = "0.15"
+symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
+
+# Native file picker & logging
+rfd = "0.15"
+env_logger = "0.11"
+log = "0.4"
+
+# Streaming media integration (MPRIS D-Bus, album cover color extraction, synced lyrics)
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
+ureq = "3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

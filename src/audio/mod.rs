@@ -1,0 +1,454 @@
+pub mod decoder;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, Stream};
+
+use crate::dsp::{
+    AudioFrameMetrics, BeatDetector, PrismatonConfig, PrismatonDsp, SpectrumBridge,
+    CANONICAL_SAMPLE_RATE,
+};
+pub use decoder::{load_audio_file, DecodedTrack};
+
+/// Loop modes mirroring `ELiveMusicPlayerLoopType` (§5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopMode {
+    NoneLoop,
+    SingleLoop,
+    AllLoop,
+}
+
+impl LoopMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoneLoop => "No Loop",
+            Self::SingleLoop => "Single Loop",
+            Self::AllLoop => "All Loop",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::NoneLoop => Self::SingleLoop,
+            Self::SingleLoop => Self::AllLoop,
+            Self::AllLoop => Self::NoneLoop,
+        }
+    }
+}
+
+/// Shared control state between UI thread and audio thread.
+pub struct SharedAudioControl {
+    pub playing: bool,
+    pub volume: f32,
+    pub loop_mode: LoopMode,
+    pub dsp_config: PrismatonConfig,
+    pub playlist: Vec<Arc<DecodedTrack>>,
+    pub current_track: usize,
+    pub playhead_sample: usize,
+    pub pending_seek: Option<usize>,
+    pub track_changed: bool,
+}
+
+impl Default for SharedAudioControl {
+    fn default() -> Self {
+        Self {
+            playing: false,
+            volume: 0.80,
+            loop_mode: LoopMode::AllLoop,
+            dsp_config: PrismatonConfig::default(),
+            playlist: Vec::new(),
+            current_track: 0,
+            playhead_sample: 0,
+            pending_seek: None,
+            track_changed: false,
+        }
+    }
+}
+
+/// Main audio engine owning the `cpal` output stream, lock-free `SpectrumBridge`,
+/// and shared playback state.
+pub struct AudioEngine {
+    pub bridge: Arc<SpectrumBridge>,
+    pub control: Arc<Mutex<SharedAudioControl>>,
+    _stream: Option<Stream>,
+    pub error_message: Option<String>,
+}
+
+impl AudioEngine {
+    pub fn new() -> Self {
+        let bridge = Arc::new(SpectrumBridge::new());
+        let control = Arc::new(Mutex::new(SharedAudioControl::default()));
+
+        match Self::start_cpal_stream(Arc::clone(&bridge), Arc::clone(&control)) {
+            Ok(stream) => Self {
+                bridge,
+                control,
+                _stream: Some(stream),
+                error_message: None,
+            },
+            Err(err) => {
+                log::warn!("Audio output unavailable ({err}); running in silent fallback.");
+                Self {
+                    bridge,
+                    control,
+                    _stream: None,
+                    error_message: Some(err),
+                }
+            }
+        }
+    }
+
+    /// Poison-safe lock helper for shared audio playback & DSP configuration.
+    #[inline]
+    pub fn lock_control(&self) -> std::sync::MutexGuard<'_, SharedAudioControl> {
+        self.control.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn load_file(&self, path: &Path) -> Result<(String, u32), String> {
+        let track = Arc::new(load_audio_file(path)?);
+        let title = track.title.clone();
+        let sr = track.sample_rate;
+        let mut ctrl = self.lock_control();
+        ctrl.playlist.push(track);
+        ctrl.current_track = ctrl.playlist.len() - 1;
+        ctrl.playhead_sample = 0;
+        ctrl.pending_seek = Some(0);
+        ctrl.playing = true;
+        ctrl.track_changed = true;
+        Ok((title, sr))
+    }
+
+    fn start_cpal_stream(
+        bridge: Arc<SpectrumBridge>,
+        control: Arc<Mutex<SharedAudioControl>>,
+    ) -> Result<Stream, String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| "No default audio output device".to_string())?;
+
+        let supported = device
+            .default_output_config()
+            .map_err(|e| format!("Failed to query output config: {e}"))?;
+        let sample_format = supported.sample_format();
+        let config: cpal::StreamConfig = supported.into();
+        let out_rate = config.sample_rate.0;
+        let out_channels = config.channels as usize;
+
+        let mut processor = AudioCallbackProcessor::new(out_rate, bridge, control);
+
+        let err_fn = |err| log::error!("cpal stream error: {err}");
+        let stream = match sample_format {
+            SampleFormat::F32 => device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [f32], _| {
+                        processor.fill_f32(data, out_channels);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_output_stream(f32): {e}"))?,
+            SampleFormat::I16 => device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [i16], _| {
+                        processor.fill_i16(data, out_channels);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_output_stream(i16): {e}"))?,
+            SampleFormat::U16 => device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [u16], _| {
+                        processor.fill_u16(data, out_channels);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_output_stream(u16): {e}"))?,
+            other => return Err(format!("Unsupported sample format: {other:?}")),
+        };
+
+        stream
+            .play()
+            .map_err(|e| format!("Failed to start audio stream: {e}"))?;
+        Ok(stream)
+    }
+}
+
+/// Real-time audio callback state running exclusively on the OS audio thread.
+/// Runs `PrismatonDsp` at the **source's native sample rate** (e.g., 44.1 / 48 / 96 / 192 / 384 kHz+)
+/// and adapts cleanly to the hardware DAC sample rate.
+struct AudioCallbackProcessor {
+    out_rate: f64,
+    src_rate: f64,
+    dsp_block_size: usize,
+    bridge: Arc<SpectrumBridge>,
+    control: Arc<Mutex<SharedAudioControl>>,
+    dsp: PrismatonDsp,
+    beat: BeatDetector,
+    resample_phase: f64,
+    prev_src: [f32; 2],
+    curr_src: [f32; 2],
+    playing: bool,
+    volume: f32,
+    loop_mode: LoopMode,
+    current_track: Option<Arc<DecodedTrack>>,
+    playhead: usize,
+    mono_block: Vec<f32>,
+}
+
+impl AudioCallbackProcessor {
+    fn new(
+        out_rate: u32,
+        bridge: Arc<SpectrumBridge>,
+        control: Arc<Mutex<SharedAudioControl>>,
+    ) -> Self {
+        Self {
+            out_rate: out_rate as f64,
+            src_rate: CANONICAL_SAMPLE_RATE as f64,
+            dsp_block_size: 512,
+            bridge,
+            control,
+            dsp: PrismatonDsp::new(CANONICAL_SAMPLE_RATE, PrismatonConfig::default()),
+            beat: BeatDetector::new(),
+            resample_phase: 0.0,
+            prev_src: [0.0, 0.0],
+            curr_src: [0.0, 0.0],
+            playing: false,
+            volume: 0.80,
+            loop_mode: LoopMode::AllLoop,
+            current_track: None,
+            playhead: 0,
+            mono_block: Vec::with_capacity(4096),
+        }
+    }
+
+    fn update_source_rate(&mut self, new_rate: u32) {
+        let new_rate_f = (new_rate as f64).max(8_000.0);
+        if (self.src_rate - new_rate_f).abs() >= 1.0 {
+            self.src_rate = new_rate_f;
+            self.dsp_block_size = ((new_rate_f / 48_000.0) * 512.0).round().max(128.0) as usize;
+            self.dsp.set_sample_rate(new_rate_f as f32);
+            self.mono_block.clear();
+        }
+    }
+
+    fn sync_control(&mut self) {
+        if let Ok(mut ctrl) = self.control.try_lock() {
+            self.playing = ctrl.playing;
+            self.volume = ctrl.volume;
+            self.loop_mode = ctrl.loop_mode;
+            self.dsp.set_config(ctrl.dsp_config);
+
+            if ctrl.track_changed {
+                ctrl.track_changed = false;
+                self.current_track = ctrl.playlist.get(ctrl.current_track).cloned();
+                self.playhead = ctrl.playhead_sample;
+                self.dsp.reset();
+                self.beat.reset();
+            }
+            if let Some(seek) = ctrl.pending_seek.take() {
+                self.playhead = seek;
+            }
+            ctrl.playhead_sample = self.playhead;
+        }
+
+        if let Some(track) = &self.current_track {
+            self.update_source_rate(track.sample_rate);
+        }
+    }
+
+    fn handle_track_end(&mut self) {
+        if let Ok(mut ctrl) = self.control.try_lock() {
+            if ctrl.playlist.is_empty() {
+                self.playing = false;
+                ctrl.playing = false;
+                return;
+            }
+            match ctrl.loop_mode {
+                LoopMode::SingleLoop => {
+                    self.playhead = 0;
+                    ctrl.playhead_sample = 0;
+                }
+                LoopMode::AllLoop => {
+                    ctrl.current_track = (ctrl.current_track + 1) % ctrl.playlist.len();
+                    self.current_track = ctrl.playlist.get(ctrl.current_track).cloned();
+                    self.playhead = 0;
+                    ctrl.playhead_sample = 0;
+                }
+                LoopMode::NoneLoop => {
+                    if ctrl.current_track + 1 < ctrl.playlist.len() {
+                        ctrl.current_track += 1;
+                        self.current_track = ctrl.playlist.get(ctrl.current_track).cloned();
+                        self.playhead = 0;
+                        ctrl.playhead_sample = 0;
+                    } else {
+                        self.playing = false;
+                        ctrl.playing = false;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn next_native_stereo(&mut self) -> [f32; 2] {
+        let stereo = if self.playing {
+            if let Some(track) = &self.current_track {
+                if self.playhead < track.samples.len() {
+                    let s = track.samples[self.playhead];
+                    self.playhead += 1;
+                    s
+                } else {
+                    self.handle_track_end();
+                    [0.0, 0.0]
+                }
+            } else {
+                [0.0, 0.0]
+            }
+        } else {
+            [0.0, 0.0]
+        };
+
+        let mono = 0.5 * (stereo[0] + stereo[1]);
+        self.mono_block.push(mono);
+        if self.mono_block.len() >= self.dsp_block_size {
+            self.process_dsp_block();
+        }
+
+        [stereo[0] * self.volume, stereo[1] * self.volume]
+    }
+
+    fn process_dsp_block(&mut self) {
+        let mut sum_sq = 0.0_f32;
+        let mut peak = 0.0_f32;
+        for &m in &self.mono_block {
+            sum_sq += m * m;
+            let a = m.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+        let rms = (sum_sq / self.mono_block.len() as f32).sqrt();
+        let block_dt = self.mono_block.len() as f64 / self.src_rate;
+
+        self.dsp.process_mono(&self.mono_block);
+        let spectrum = *self.dsp.spectrum();
+        let spectrum_db = *self.dsp.spectrum_db();
+        let (spectral_flux, bass_energy, beat_counter, beat_strength, estimated_bpm) =
+            self.beat.update(&spectrum, block_dt);
+
+        let metrics = AudioFrameMetrics {
+            spectrum,
+            spectrum_db,
+            active_bands: self.dsp.active_bands(),
+            rms,
+            peak,
+            bass_energy,
+            spectral_flux,
+            beat_counter,
+            beat_strength,
+            estimated_bpm,
+            sample_rate: self.src_rate as f32,
+        };
+        self.bridge.publish(&metrics);
+        self.mono_block.clear();
+    }
+
+    #[inline]
+    fn next_device_stereo(&mut self) -> [f32; 2] {
+        let step = self.src_rate / self.out_rate;
+        if (step - 1.0).abs() < 1e-6 {
+            return self.next_native_stereo();
+        }
+
+        self.resample_phase += step;
+        if step > 1.0 {
+            let mut sum_l = 0.0_f32;
+            let mut sum_r = 0.0_f32;
+            let mut count = 0u32;
+            while self.resample_phase >= 1.0 {
+                self.resample_phase -= 1.0;
+                self.prev_src = self.curr_src;
+                self.curr_src = self.next_native_stereo();
+                sum_l += self.curr_src[0];
+                sum_r += self.curr_src[1];
+                count += 1;
+            }
+            if count > 0 {
+                [sum_l / count as f32, sum_r / count as f32]
+            } else {
+                self.curr_src
+            }
+        } else {
+            while self.resample_phase >= 1.0 {
+                self.resample_phase -= 1.0;
+                self.prev_src = self.curr_src;
+                self.curr_src = self.next_native_stereo();
+            }
+            let t = self.resample_phase as f32;
+            [
+                self.prev_src[0] + (self.curr_src[0] - self.prev_src[0]) * t,
+                self.prev_src[1] + (self.curr_src[1] - self.prev_src[1]) * t,
+            ]
+        }
+    }
+
+    fn fill_f32(&mut self, data: &mut [f32], channels: usize) {
+        self.sync_control();
+        for frame in data.chunks_exact_mut(channels) {
+            let [l, r] = self.next_device_stereo();
+            if channels == 1 {
+                frame[0] = 0.5 * (l + r);
+            } else {
+                frame[0] = l;
+                frame[1] = r;
+                for ch in &mut frame[2..] {
+                    *ch = 0.0;
+                }
+            }
+        }
+    }
+
+    fn fill_i16(&mut self, data: &mut [i16], channels: usize) {
+        self.sync_control();
+        for frame in data.chunks_exact_mut(channels) {
+            let [l, r] = self.next_device_stereo();
+            let li = (l.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            let ri = (r.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            if channels == 1 {
+                frame[0] = ((li as i32 + ri as i32) / 2) as i16;
+            } else {
+                frame[0] = li;
+                frame[1] = ri;
+                for ch in &mut frame[2..] {
+                    *ch = 0;
+                }
+            }
+        }
+    }
+
+    fn fill_u16(&mut self, data: &mut [u16], channels: usize) {
+        self.sync_control();
+        for frame in data.chunks_exact_mut(channels) {
+            let [l, r] = self.next_device_stereo();
+            let lu = ((l.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
+            let ru = ((r.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32) as u16;
+            if channels == 1 {
+                frame[0] = ((lu as u32 + ru as u32) / 2) as u16;
+            } else {
+                frame[0] = lu;
+                frame[1] = ru;
+                for ch in &mut frame[2..] {
+                    *ch = 32768;
+                }
+            }
+        }
+    }
+}

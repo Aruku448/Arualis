@@ -1,0 +1,867 @@
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
+use winit::window::Window;
+
+use crate::visual::{BillboardDot, CameraUniform, VisualizerScene};
+
+const MAX_DOTS: usize = 65_536;
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const UI_OVERLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct MipParams {
+    texel_size: [f32; 2],
+    threshold: f32,
+    radius: f32,
+}
+
+/// 4-level UE5/Jimenez Dual-Filter Bloom pyramid (`1/2`, `1/4`, `1/8`, `1/16` res).
+struct BloomPyramid {
+    hdr_view: wgpu::TextureView,
+    ui_overlay_view: wgpu::TextureView,
+    mips: [wgpu::TextureView; 4],
+    down_bgs: [wgpu::BindGroup; 4], // hdr->m0, m0->m1, m1->m2, m2->m3
+    up_bgs: [wgpu::BindGroup; 3],   // m3->m2, m2->m1, m1->m0 (additive!)
+    composite_bg: wgpu::BindGroup,
+}
+
+/// `wgpu` HDR + 4-Mip Jimenez/Tent Pyramid Bloom renderer.
+pub struct Renderer {
+    pub surface: wgpu::Surface<'static>,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub config: wgpu::SurfaceConfiguration,
+    pub size: winit::dpi::PhysicalSize<u32>,
+
+    camera_buffer: wgpu::Buffer,
+    camera_bind_group: wgpu::BindGroup,
+
+    grid_pipeline: wgpu::RenderPipeline,
+    billboard_pipeline: wgpu::RenderPipeline,
+
+    downsample_pipeline: wgpu::RenderPipeline,
+    upsample_pipeline: wgpu::RenderPipeline,
+    composite_pipeline_sdr: wgpu::RenderPipeline,
+    composite_pipeline_hdr: Option<wgpu::RenderPipeline>,
+    sdr_format: wgpu::TextureFormat,
+    pub hdr_surface_supported: bool,
+    current_hdr_active: bool,
+
+    mip_bgl: wgpu::BindGroupLayout,
+    composite_bgl: wgpu::BindGroupLayout,
+    linear_sampler: wgpu::Sampler,
+    composite_uniform: wgpu::Buffer,
+    pyramid: BloomPyramid,
+
+    dot_instance_buffer: wgpu::Buffer,
+    pub egui_renderer: egui_wgpu::Renderer,
+}
+
+impl Renderer {
+    pub async fn new(window: Arc<Window>) -> Self {
+        let size = window.inner_size();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+
+        let surface = instance
+            .create_surface(window)
+            .expect("Failed to create wgpu surface");
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            })
+            .await
+            .expect("Failed to find a suitable GPU adapter");
+
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("Prismaton GPU Device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    memory_hints: Default::default(),
+                },
+                None,
+            )
+            .await
+            .expect("Failed to create GPU device");
+
+        let caps = surface.get_capabilities(&adapter);
+        let sdr_format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let hdr_surface_supported = caps.formats.contains(&wgpu::TextureFormat::Rgba16Float);
+        log::info!(
+            "Surface formats: {:?} (sdr={:?}, hdr_scrgb_supported={})",
+            caps.formats,
+            sdr_format,
+            hdr_surface_supported
+        );
+        let format = sdr_format;
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let camera_uniform = CameraUniform::zeroed();
+        let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Camera Uniform"),
+            contents: bytemuck::bytes_of(&camera_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let camera_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Camera BGL"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Camera Bind Group"),
+            layout: &camera_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            }],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Prismaton AC8 HDR Pyramid Bloom Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+
+        let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Scene Pipeline Layout"),
+            bind_group_layouts: &[&camera_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+
+        // 1. Exact Dot-Aligned Perspective Floor Grid -> HDR_FORMAT
+        let grid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Floor Grid Pipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_grid"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_grid"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // 2. Crisp HDR Billboard Orbs & Soft Vertical Light Beams -> HDR_FORMAT
+        let dot_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<BillboardDot>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+
+        let billboard_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("HDR Crisp Orb & Beam Pipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_billboard"),
+                buffers: &[dot_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_billboard"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(additive_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // 3. 4-Mip Pyramid Bloom Pipelines
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Pyramid Linear Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let mip_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Bloom Mip BGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let mip_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Bloom Mip Layout"),
+            bind_group_layouts: &[&mip_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let downsample_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Bloom Downsample Pipeline"),
+            layout: Some(&mip_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_bloom_downsample"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        // Upsample blends ADDITIVELY onto the finer mip level (exact Jimenez/UE5 tent accumulation!)
+        let upsample_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Bloom Upsample Pipeline"),
+            layout: Some(&mip_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fullscreen"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_bloom_upsample"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(additive_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Composite BGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Composite Layout"),
+            bind_group_layouts: &[&composite_bgl],
+            push_constant_ranges: &[],
+        });
+
+        let mk_composite = |target_fmt: wgpu::TextureFormat, label: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&composite_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_composite"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_fmt,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+
+        let composite_pipeline_sdr = mk_composite(sdr_format, "AgX SDR Composite Pipeline");
+        let composite_pipeline_hdr = if hdr_surface_supported {
+            Some(mk_composite(
+                wgpu::TextureFormat::Rgba16Float,
+                "AgX HDR scRGB Composite Pipeline",
+            ))
+        } else {
+            None
+        };
+
+        let composite_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Composite Params"),
+            contents: bytemuck::cast_slice(&[1.0_f32, 1.05_f32, 0.0_f32, 0.0_f32]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let pyramid = create_bloom_pyramid(
+            &device,
+            config.width,
+            config.height,
+            &mip_bgl,
+            &composite_bgl,
+            &linear_sampler,
+            &composite_uniform,
+        );
+
+        let dot_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Billboard Dot & Beam Buffer"),
+            size: (MAX_DOTS * std::mem::size_of::<BillboardDot>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // Single offscreen Rgba8UnormSrgb egui renderer — composited linearly in fs_composite
+        // so both SDR and HDR (Rgba16Float scRGB) get crisp sRGB-decoded UI without milky washout!
+        let egui_renderer = egui_wgpu::Renderer::new(&device, UI_OVERLAY_FORMAT, None, 1, false);
+
+        Self {
+            surface,
+            device,
+            queue,
+            config,
+            size,
+            camera_buffer,
+            camera_bind_group,
+            grid_pipeline,
+            billboard_pipeline,
+            downsample_pipeline,
+            upsample_pipeline,
+            composite_pipeline_sdr,
+            composite_pipeline_hdr,
+            sdr_format,
+            hdr_surface_supported,
+            current_hdr_active: false,
+            mip_bgl,
+            composite_bgl,
+            linear_sampler,
+            composite_uniform,
+            pyramid,
+            dot_instance_buffer,
+            egui_renderer,
+        }
+    }
+
+    pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
+        if new_size.width == 0 || new_size.height == 0 {
+            return;
+        }
+        self.size = new_size;
+        self.config.width = new_size.width;
+        self.config.height = new_size.height;
+        self.surface.configure(&self.device, &self.config);
+        self.pyramid = create_bloom_pyramid(
+            &self.device,
+            self.config.width,
+            self.config.height,
+            &self.mip_bgl,
+            &self.composite_bgl,
+            &self.linear_sampler,
+            &self.composite_uniform,
+        );
+    }
+
+    pub fn render_frame(
+        &mut self,
+        scene: &VisualizerScene,
+        egui_ctx: &egui::Context,
+        full_output: egui::FullOutput,
+        screen_descriptor: egui_wgpu::ScreenDescriptor,
+    ) -> Result<(), wgpu::SurfaceError> {
+        // Live swapchain reconfiguration when toggling between SDR (Rgba8UnormSrgb)
+        // and Native HDR (Rgba16Float scRGB Linear) — both egui renderers stay alive so
+        // font atlas & album cover textures are NEVER lost!
+        let want_hdr = scene.config.output_color == crate::visual::OutputColorMode::HdrBt2020Pq
+            && self.hdr_surface_supported;
+        if want_hdr != self.current_hdr_active {
+            self.current_hdr_active = want_hdr;
+            self.config.format = if want_hdr {
+                wgpu::TextureFormat::Rgba16Float
+            } else {
+                self.sdr_format
+            };
+            self.surface.configure(&self.device, &self.config);
+        }
+
+        let output = self.surface.get_current_texture()?;
+        let swap_view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        let cam_u = CameraUniform::from_scene(scene, aspect);
+        self.queue
+            .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_u));
+
+        let output_mode = if self.current_hdr_active { 1.0_f32 } else { 0.0_f32 };
+        let comp_vals = [
+            scene.effective_bloom(),
+            scene.config.brightness_gain,
+            output_mode,
+            scene.config.chroma_compensation,
+        ];
+        self.queue
+            .write_buffer(&self.composite_uniform, 0, bytemuck::cast_slice(&comp_vals));
+
+        let dot_count = scene.dots.len().min(MAX_DOTS);
+        if dot_count > 0 {
+            self.queue.write_buffer(
+                &self.dot_instance_buffer,
+                0,
+                bytemuck::cast_slice(&scene.dots[..dot_count]),
+            );
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Prismaton HDR Frame Encoder"),
+            });
+
+        // PASS 1: Render crisp 3D scene into offscreen Rgba16Float HDR buffer
+        let bg = scene.background_rgba();
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("HDR 3D Scene Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.pyramid.hdr_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: bg[0],
+                            g: bg[1],
+                            b: bg[2],
+                            a: bg[3],
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            rpass.set_bind_group(0, &self.camera_bind_group, &[]);
+            rpass.set_pipeline(&self.grid_pipeline);
+            rpass.draw(0..6, 0..1);
+
+            if dot_count > 0 {
+                rpass.set_pipeline(&self.billboard_pipeline);
+                rpass.set_vertex_buffer(0, self.dot_instance_buffer.slice(..));
+                rpass.draw(0..6, 0..dot_count as u32);
+            }
+        }
+
+        // PASS 2..5: Downsample pyramid (HDR -> mip0 -> mip1 -> mip2 -> mip3)
+        for i in 0..4 {
+            run_fs_pass(
+                &mut encoder,
+                "Bloom Downsample",
+                &self.pyramid.mips[i],
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                &self.downsample_pipeline,
+                &self.pyramid.down_bgs[i],
+            );
+        }
+
+        // PASS 6..8: Additive Tent-Filter Upsample (mip3 -> mip2 -> mip1 -> mip0)
+        for i in (0..3).rev() {
+            run_fs_pass(
+                &mut encoder,
+                "Bloom Upsample",
+                &self.pyramid.mips[i],
+                wgpu::LoadOp::Load, // Additive accumulation onto finer mip!
+                &self.upsample_pipeline,
+                &self.pyramid.up_bgs[i],
+            );
+        }
+
+        // PASS 9: Render egui HUD into offscreen Rgba8UnormSrgb overlay (transparent clear)
+        let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, image_delta) in &full_output.textures_delta.set {
+            self.egui_renderer
+                .update_texture(&self.device, &self.queue, *id, image_delta);
+        }
+        self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen_descriptor,
+        );
+
+        {
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui HUD Offscreen Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.pyramid.ui_overlay_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.egui_renderer
+                .render(&mut rpass.forget_lifetime(), &paint_jobs, &screen_descriptor);
+        }
+
+        // PASS 10: AgX Composite + Linear UI Overlay (HDR scRGB or SDR Rec.709 -> swapchain)
+        let active_composite = if self.current_hdr_active {
+            self.composite_pipeline_hdr
+                .as_ref()
+                .unwrap_or(&self.composite_pipeline_sdr)
+        } else {
+            &self.composite_pipeline_sdr
+        };
+        run_fs_pass(
+            &mut encoder,
+            "AgX Composite",
+            &swap_view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            active_composite,
+            &self.pyramid.composite_bg,
+        );
+
+        for id in &full_output.textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        output.present();
+        Ok(())
+    }
+}
+
+fn run_fs_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    target: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+    pipeline: &wgpu::RenderPipeline,
+    bind_group: &wgpu::BindGroup,
+) {
+    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    });
+    rpass.set_pipeline(pipeline);
+    rpass.set_bind_group(0, bind_group, &[]);
+    rpass.draw(0..3, 0..1);
+}
+
+fn create_tex(
+    device: &wgpu::Device,
+    w: u32,
+    h: u32,
+    format: wgpu::TextureFormat,
+    label: &str,
+) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn create_hdr_tex(device: &wgpu::Device, w: u32, h: u32, label: &str) -> wgpu::TextureView {
+    create_tex(device, w, h, HDR_FORMAT, label)
+}
+
+fn create_bloom_pyramid(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    mip_bgl: &wgpu::BindGroupLayout,
+    composite_bgl: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    composite_uniform: &wgpu::Buffer,
+) -> BloomPyramid {
+    let hdr_view = create_hdr_tex(device, width, height, "HDR Scene");
+    let ui_overlay_view = create_tex(device, width, height, UI_OVERLAY_FORMAT, "UI Overlay sRGB");
+
+    let sizes = [
+        ((width / 2).max(1), (height / 2).max(1)),
+        ((width / 4).max(1), (height / 4).max(1)),
+        ((width / 8).max(1), (height / 8).max(1)),
+        ((width / 16).max(1), (height / 16).max(1)),
+    ];
+    let mips = [
+        create_hdr_tex(device, sizes[0].0, sizes[0].1, "Bloom Mip 0"),
+        create_hdr_tex(device, sizes[1].0, sizes[1].1, "Bloom Mip 1"),
+        create_hdr_tex(device, sizes[2].0, sizes[2].1, "Bloom Mip 2"),
+        create_hdr_tex(device, sizes[3].0, sizes[3].1, "Bloom Mip 3"),
+    ];
+
+    let mk_bg = |label: &str, src: &wgpu::TextureView, src_w: u32, src_h: u32, threshold: f32, radius: f32| {
+        let params = MipParams {
+            texel_size: [1.0 / src_w.max(1) as f32, 1.0 / src_h.max(1) as f32],
+            threshold,
+            radius,
+        };
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: mip_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: buf.as_entire_binding(),
+                },
+            ],
+        })
+    };
+
+    let down_bgs = [
+        mk_bg("Down 0", &hdr_view, width, height, 0.45, 1.0),
+        mk_bg("Down 1", &mips[0], sizes[0].0, sizes[0].1, 0.0, 1.0),
+        mk_bg("Down 2", &mips[1], sizes[1].0, sizes[1].1, 0.0, 1.0),
+        mk_bg("Down 3", &mips[2], sizes[2].0, sizes[2].1, 0.0, 1.0),
+    ];
+
+    let up_bgs = [
+        mk_bg("Up 1->0", &mips[1], sizes[1].0, sizes[1].1, 0.0, 1.25),
+        mk_bg("Up 2->1", &mips[2], sizes[2].0, sizes[2].1, 0.0, 1.35),
+        mk_bg("Up 3->2", &mips[3], sizes[3].0, sizes[3].1, 0.0, 1.45),
+    ];
+
+    let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Composite BG"),
+        layout: composite_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&hdr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&mips[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: composite_uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&ui_overlay_view),
+            },
+        ],
+    });
+
+    BloomPyramid {
+        hdr_view,
+        ui_overlay_view,
+        mips,
+        down_bgs,
+        up_bgs,
+        composite_bg,
+    }
+}
