@@ -70,6 +70,10 @@ struct BloomPyramid {
 
 /// `wgpu` HDR + 4-Mip Jimenez/Tent Pyramid Bloom renderer.
 pub struct Renderer {
+    #[allow(dead_code)]
+    instance: wgpu::Instance,
+    #[allow(dead_code)]
+    adapter: wgpu::Adapter,
     pub surface: wgpu::Surface<'static>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -115,8 +119,13 @@ impl Renderer {
         #[cfg(target_os = "windows")]
         let win_hwnd = win_hdr::extract_hwnd(&window);
 
+        #[cfg(target_os = "android")]
+        let backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        #[cfg(not(target_os = "android"))]
+        let backends = wgpu::Backends::PRIMARY;
+
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
+            backends,
             ..Default::default()
         });
 
@@ -133,12 +142,17 @@ impl Renderer {
             .await
             .expect("Failed to find a suitable GPU adapter");
 
+        #[cfg(target_os = "android")]
+        let required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        #[cfg(not(target_os = "android"))]
+        let required_limits = wgpu::Limits::default();
+
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("Prismaton GPU Device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
+                    required_limits,
                     memory_hints: Default::default(),
                 },
                 None,
@@ -153,12 +167,19 @@ impl Renderer {
             .copied()
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
+        #[cfg_attr(target_os = "android", allow(unused_variables))]
         let hdr_format_capable = caps.formats.contains(&wgpu::TextureFormat::Rgba16Float);
         #[cfg(target_os = "windows")]
         let win_hdr_info = win_hdr::query_monitor_hdr_info(win_hwnd);
         #[cfg(target_os = "windows")]
         let hdr_surface_supported = hdr_format_capable && win_hdr_info.hdr_enabled;
-        #[cfg(not(target_os = "windows"))]
+        // On Android, exposing an uncalibrated Rgba16Float scRGB swapchain without Android
+        // SurfaceControl HDR headroom negotiation causes the OS HDR brightness manager to fight
+        // with in-app brightness/bloom controls. Keep the internal 16-bit Linear BT.2020 + AgX
+        // pipeline and present cleanly to sRGB!
+        #[cfg(target_os = "android")]
+        let hdr_surface_supported = false;
+        #[cfg(not(any(target_os = "windows", target_os = "android")))]
         let hdr_surface_supported = hdr_format_capable;
 
         #[cfg(target_os = "windows")]
@@ -180,7 +201,11 @@ impl Renderer {
         );
         let format = sdr_format;
 
-        // Prefer Mailbox (zero-tearing VSync without blocking Wayland/KWin resize!) over Fifo
+        // Prefer Mailbox on desktop (zero-tearing VSync without blocking Wayland/KWin resize!),
+        // and Fifo on Android (SurfaceFlinger native VSync, avoids thermal throttling / driver quirks).
+        #[cfg(target_os = "android")]
+        let present_mode = wgpu::PresentMode::Fifo;
+        #[cfg(not(target_os = "android"))]
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
             wgpu::PresentMode::Mailbox
         } else {
@@ -583,6 +608,8 @@ impl Renderer {
         let egui_renderer = egui_wgpu::Renderer::new(&device, UI_OVERLAY_FORMAT, None, 1, false);
 
         Self {
+            instance,
+            adapter,
             surface,
             device,
             queue,
@@ -615,6 +642,38 @@ impl Renderer {
             pyramid,
             dot_instance_buffer,
             egui_renderer,
+        }
+    }
+
+    /// Recreate the `wgpu::Surface` after Android `suspended()` -> `resumed()` lifecycle
+    /// transitions where the OS destroys and recreates the `ANativeWindow`, keeping the
+    /// GPU device, render pipelines, and egui font/cover textures intact.
+    #[cfg(target_os = "android")]
+    pub fn recreate_surface(&mut self, window: Arc<Window>) {
+        let size = window.inner_size();
+        match self.instance.create_surface(window) {
+            Ok(surface) => {
+                let caps = surface.get_capabilities(&self.adapter);
+                if !caps.alpha_modes.is_empty() {
+                    self.config.alpha_mode = caps.alpha_modes[0];
+                }
+                self.surface = surface;
+                self.size = size;
+                self.config.width = size.width.max(1);
+                self.config.height = size.height.max(1);
+                self.pending_size = None;
+                self.surface.configure(&self.device, &self.config);
+                self.pyramid = create_bloom_pyramid(
+                    &self.device,
+                    self.config.width,
+                    self.config.height,
+                    &self.mip_bgl,
+                    &self.composite_bgl,
+                    &self.linear_sampler,
+                    &self.composite_uniform,
+                );
+            }
+            Err(e) => log::error!("Failed to recreate Android wgpu surface: {e}"),
         }
     }
 
@@ -706,6 +765,10 @@ impl Renderer {
                 self.sdr_format
             };
             need_configure = true;
+        }
+
+        if self.config.width == 0 || self.config.height == 0 {
+            return Ok(());
         }
 
         if need_configure {

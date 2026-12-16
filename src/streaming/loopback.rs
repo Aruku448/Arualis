@@ -45,7 +45,17 @@ impl SystemLoopbackCapture {
                 stream_recorder,
             )
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(target_os = "android")]
+        {
+            android_impl::start(
+                bridge,
+                dsp_config,
+                track_epoch,
+                #[cfg(feature = "onnx-align")]
+                stream_recorder,
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
         {
             let _ = (bridge, dsp_config, track_epoch);
             #[cfg(feature = "onnx-align")]
@@ -56,6 +66,11 @@ impl SystemLoopbackCapture {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        #[cfg(target_os = "android")]
+        {
+            crate::android_bridge::stop_audio_capture();
+            crate::android_bridge::notify_loopback_waiters();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -776,6 +791,74 @@ mod windows_impl {
         Err(format!(
             "Unsupported WASAPI mix format tag={format_tag:#x}, bits={bits}"
         ))
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_impl {
+    use super::*;
+    use std::time::Duration;
+
+    pub fn start(
+        bridge: Arc<SpectrumBridge>,
+        dsp_config: Arc<Mutex<PrismatonConfig>>,
+        track_epoch: Arc<AtomicU64>,
+        #[cfg(feature = "onnx-align")] stream_recorder: Arc<Mutex<StreamAudioRecorder>>,
+    ) -> Result<SystemLoopbackCapture, String> {
+        crate::android_bridge::clear_loopback_pcm();
+        crate::android_bridge::start_audio_capture();
+
+        let initial_rate = crate::android_bridge::capture_sample_rate();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+
+        let handle = thread::Builder::new()
+            .name("android-loopback-dsp".to_string())
+            .spawn(move || {
+                let mut active_rate = initial_rate;
+                let mut pipeline = LoopbackDspPipeline::new(
+                    active_rate,
+                    Arc::clone(&bridge),
+                    Arc::clone(&dsp_config),
+                    Arc::clone(&track_epoch),
+                    #[cfg(feature = "onnx-align")]
+                    Arc::clone(&stream_recorder),
+                );
+                let mut pcm = Vec::with_capacity(2048);
+
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let cur_rate = crate::android_bridge::capture_sample_rate();
+                    if cur_rate != active_rate {
+                        active_rate = cur_rate;
+                        pipeline = LoopbackDspPipeline::new(
+                            active_rate,
+                            Arc::clone(&bridge),
+                            Arc::clone(&dsp_config),
+                            Arc::clone(&track_epoch),
+                            #[cfg(feature = "onnx-align")]
+                            Arc::clone(&stream_recorder),
+                        );
+                    }
+
+                    let got = crate::android_bridge::pop_loopback_pcm(
+                        &mut pcm,
+                        2048,
+                        Duration::from_millis(50),
+                    );
+                    if got >= 2 {
+                        for pair in pcm.chunks_exact(2) {
+                            pipeline.push_stereo(pair[0], pair[1]);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn Android loopback DSP thread: {e}"))?;
+
+        Ok(SystemLoopbackCapture {
+            stop_flag,
+            handle: Some(handle),
+            capture_rate: initial_rate,
+        })
     }
 }
 

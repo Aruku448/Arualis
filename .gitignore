@@ -16,3 +16,9 @@ Thumbs.db
 
 # Local album remake assets (copyrighted booklet scans)
 /assets/kairo_remake/
+
+# Android build outputs & local SDK config
+/android/.gradle/
+/android/local.properties
+/android/app/build/
+/android/app/src/main/jniLibs/

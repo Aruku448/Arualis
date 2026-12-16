@@ -59,12 +59,14 @@ pub enum MprisCommand {
     },
 }
 
-/// Cross-platform system media session backend (Linux MPRIS2 / Windows SMTC).
+/// Cross-platform system media session backend (Linux MPRIS2 / Windows SMTC / Android MediaSession).
 pub struct MediaSessionBackend {
     #[cfg(target_os = "linux")]
     inner: linux_mpris::LinuxMprisBackend,
     #[cfg(target_os = "windows")]
     inner: windows_smtc::WindowsSmtcBackend,
+    #[cfg(target_os = "android")]
+    inner: android_media::AndroidMediaBackend,
 }
 
 impl MediaSessionBackend {
@@ -77,31 +79,56 @@ impl MediaSessionBackend {
         {
             windows_smtc::WindowsSmtcBackend::connect().map(|inner| Self { inner })
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(target_os = "android")]
+        {
+            android_media::AndroidMediaBackend::connect().map(|inner| Self { inner })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
         {
             None
         }
     }
 
     pub fn poll_active(&mut self) -> Option<MprisTrackInfo> {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
         {
             self.inner.poll_active()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
         {
             None
         }
     }
 
     pub fn send_command(&self, bus_name: &str, cmd: MprisCommand) {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
         {
             self.inner.send_command(bus_name, cmd);
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
         {
             let _ = (bus_name, cmd);
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+mod android_media {
+    use super::*;
+
+    pub struct AndroidMediaBackend;
+
+    impl AndroidMediaBackend {
+        pub fn connect() -> Option<Self> {
+            Some(Self)
+        }
+
+        pub fn poll_active(&mut self) -> Option<MprisTrackInfo> {
+            crate::android_bridge::poll_media_session()
+        }
+
+        pub fn send_command(&self, bus_name: &str, cmd: MprisCommand) {
+            crate::android_bridge::send_media_command(bus_name, cmd);
         }
     }
 }

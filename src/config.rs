@@ -36,7 +36,12 @@ impl AppConfig {
                 .filter(|h| !h.trim().is_empty())
                 .map(|h| PathBuf::from(h).join(".config").join("arualis").join("config.json"));
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "android")]
+        {
+            return crate::android_bridge::internal_data_dir()
+                .map(|d| d.join("config.json"));
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "android")))]
         {
             if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
                 if !xdg.trim().is_empty() {

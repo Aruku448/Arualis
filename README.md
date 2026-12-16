@@ -1,6 +1,6 @@
 # Arualis
 
-基于 **Rust + wgpu** 开发的原生实时 3D 音频视觉播放器，面向高刷新率与 HDR 显示器，支持本地无损音频播放与 Linux MPRIS2 系统媒体源联动。
+基于 **Rust + wgpu** 开发的原生实时 3D 音频视觉播放器，面向高刷新率与 HDR 显示器，支持 **Linux / Windows / Android (arm64-v8a)** 本地无损音频播放与系统媒体源联动。
 
 ---
 
@@ -50,6 +50,17 @@ cargo run --release --features onnx-align
 
 ```bash
 cargo run --release --features onnx-align -- /path/to/track.flac
+```
+
+### Android 版构建（arm64-v8a，Android 10+ / API 29+）
+
+支持原生 Vulkan 3D 渲染、单指旋转 / 双指缩放触控、竖屏与横屏分栏自适应 UI、本机曲库一键扫描（`MediaStore`）、系统媒体联动（`NotificationListenerService`）以及独立的「权限与音频采集策略」设置页（全局混音 `Visualizer(0)` / 麦克风环境拾音 / 高精度 `AudioPlaybackCapture` 内录）。
+
+配置好 Android SDK / NDK、`rustup target add aarch64-linux-android` 与 `cargo-ndk` 后一键构建 APK：
+
+```bash
+./android/build-apk.sh          # 构建 Debug APK
+./android/build-apk.sh release  # 构建 Release APK
 ```
 
 ---

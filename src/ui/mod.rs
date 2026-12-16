@@ -2,7 +2,7 @@ mod inspector;
 pub mod lyrics;
 
 use std::path::PathBuf;
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 use std::process::Command;
 use std::time::Instant;
 
@@ -31,6 +31,8 @@ pub enum SettingsPage {
     CameraLyrics,
     Appearance,
     DspEngine,
+    #[cfg(target_os = "android")]
+    AndroidPrivacy,
 }
 
 pub struct HudState {
@@ -85,7 +87,7 @@ pub struct HudState {
     was_want_showcase: bool,
     was_in_long_interlude: bool,
     last_pointer_pos: Option<Pos2>,
-    last_interaction: Instant,
+    pub last_interaction: Instant,
 }
 
 impl HudState {
@@ -272,7 +274,43 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         (sans, list)
     };
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "android")]
+    let (sans_font, fallback_fonts): (Option<PathBuf>, Vec<(&'static str, PathBuf)>) = {
+        let pick_first = |candidates: &[&str]| -> Option<PathBuf> {
+            candidates
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+        };
+        let sans = pick_first(&[
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/RobotoStatic-Regular.ttf",
+            "/system/fonts/DroidSans.ttf",
+        ]);
+        let mut list = Vec::new();
+        if let Some(p) = pick_first(&[
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSerifCJK-Regular.ttc",
+            "/system/fonts/DroidSansFallback.ttf",
+        ]) {
+            list.push(("sys_cjk", p));
+        }
+        if let Some(p) = pick_first(&[
+            "/system/fonts/NotoSansThai-Regular.ttf",
+            "/system/fonts/NotoSansThaiUI-Regular.ttf",
+        ]) {
+            list.push(("sys_th", p));
+        }
+        if let Some(p) = pick_first(&[
+            "/system/fonts/NotoSansArabic-Regular.ttf",
+            "/system/fonts/NotoNaskhArabic-Regular.ttf",
+        ]) {
+            list.push(("sys_ar", p));
+        }
+        (sans, list)
+    };
+
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
     let (sans_font, fallback_fonts): (Option<PathBuf>, Vec<(&'static str, PathBuf)>) = {
         let query_fc_match = |pattern: &str| -> Option<PathBuf> {
             let out = Command::new("fc-match")
@@ -465,6 +503,9 @@ pub fn draw_hud(
     let cover_t = ease_out_cubic(hud.cover_transition);
 
     let screen = ctx.screen_rect();
+    if !screen.is_finite() || screen.width() < 2.0 || screen.height() < 2.0 {
+        return;
+    }
     let is_streaming = streaming.loopback_active;
 
     let need_playlist = hud.drawer_open && hud.drawer_tab == DrawerTab::Queue;
@@ -568,7 +609,11 @@ pub fn draw_hud(
         };
         (local_title.clone(), sub, true)
     } else {
-        ("Arualis".to_string(), "拖入音频文件或开启监听".to_string(), false)
+        #[cfg(target_os = "android")]
+        let hint = "点击右侧设置导入音频或开启监听".to_string();
+        #[cfg(not(target_os = "android"))]
+        let hint = "拖入音频文件或开启监听".to_string();
+        ("Arualis".to_string(), hint, false)
     };
 
     // Cover-adaptive pearlescent accent color (zero hard-coded cyan-blue!)
@@ -584,6 +629,7 @@ pub fn draw_hud(
     // Dragging the desktop window narrow (< 560pt or portrait aspect) switches seamlessly to Mobile UI.
     let is_compact = screen.width() < 560.0
         || (screen.width() < 760.0 && screen.width() < screen.height() * 0.80);
+    let is_short_landscape = !is_compact && screen.height() < 500.0;
 
     // Compute drawer two-phase droplet morph progress up front (snappy open 0.26s, graceful close 0.46s)
     // so BOTH the sky Album Showcase AND Lyrics smoothly glide aside on desktop!
@@ -598,6 +644,11 @@ pub fn draw_hud(
     let da_eased = ease_out_cubic(((da - 0.25) / 0.75).clamp(0.0, 1.0));
     let drawer_w = if is_compact {
         (screen.width() - 20.0).max(260.0).round()
+    } else if is_short_landscape {
+        (screen.width() * 0.42)
+            .clamp(290.0, 360.0)
+            .min((screen.width() - 48.0).max(260.0))
+            .round()
     } else {
         (screen.width() * 0.28)
             .clamp(336.0, 396.0)
@@ -938,17 +989,28 @@ pub fn draw_hud(
                     });
                 });
         } else {
-            let cover_sz = (screen.height() * 0.29)
-                .clamp(180.0, 260.0)
-                .min((avail_w * 0.36).max(140.0))
-                .round();
+            let cover_sz = if is_short_landscape {
+                (screen.height() * 0.34)
+                    .clamp(96.0, 140.0)
+                    .min((avail_w * 0.30).max(96.0))
+                    .round()
+            } else {
+                (screen.height() * 0.29)
+                    .clamp(180.0, 260.0)
+                    .min((avail_w * 0.36).max(140.0))
+                    .round()
+            };
             let stage_w = (avail_w * 0.78)
-                .clamp(340.0, 740.0)
-                .min((avail_w - 32.0).max(320.0))
+                .clamp(300.0, 740.0)
+                .min((avail_w - 32.0).max(280.0))
                 .round();
             let stage_h = (cover_sz + 24.0).round();
             let stage_x = ((avail_w - stage_w) * 0.5).max(16.0).round();
-            let stage_y = (screen.height() * 0.12).clamp(44.0, 124.0).round() + lift_y;
+            let stage_y = if is_short_landscape {
+                (screen.height() * 0.08).clamp(16.0, 34.0).round() + lift_y
+            } else {
+                (screen.height() * 0.12).clamp(44.0, 124.0).round() + lift_y
+            };
             let stage_rect =
                 Rect::from_min_size(Pos2::new(stage_x, stage_y), Vec2::new(stage_w, stage_h));
 
@@ -1089,8 +1151,12 @@ pub fn draw_hud(
     // Cinema Idle Auto-Fade: wake smoothly on pointer movement/click/scroll or open drawer;
     // gently dissolve into the 3D stage after 3.2s of stillness!
     let (ptr_pos, ptr_active) = ctx.input(|i| {
-        let p = i.pointer.hover_pos();
-        let act = i.pointer.any_down() || i.raw_scroll_delta.length_sq() > 0.1;
+        let p = i.pointer.hover_pos().or_else(|| i.pointer.interact_pos());
+        let act = i.pointer.any_down()
+            || i.pointer.any_pressed()
+            || i.pointer.any_released()
+            || i.raw_scroll_delta.length_sq() > 0.1
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
         (p, act)
     });
     let moved = match (ptr_pos, hud.last_pointer_pos) {
@@ -1103,9 +1169,20 @@ pub fn draw_hud(
         hud.last_interaction = Instant::now();
     }
     // Compute floating dock target rect & border droplet anchor from Desktop DockPosition or Mobile Compact layout
-    let dock_h = if is_compact { 136.0_f32 } else { 86.0_f32 };
+    let dock_h = if is_compact {
+        136.0_f32
+    } else if is_short_landscape {
+        82.0_f32
+    } else {
+        86.0_f32
+    };
     let dock_w = if is_compact {
         (screen.width() - 24.0).max(260.0).round()
+    } else if is_short_landscape {
+        (screen.width() * 0.76)
+            .clamp(520.0, 660.0)
+            .min((screen.width() - 32.0).max(320.0))
+            .round()
     } else {
         (screen.width() * 0.56)
             .clamp(520.0, 720.0)
@@ -1115,6 +1192,10 @@ pub fn draw_hud(
     let (dock_x, dock_y, dock_border_anchor) = if is_compact {
         let x = ((screen.width() - dock_w) * 0.5).round();
         let y = (screen.height() - dock_h - 16.0).round();
+        (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
+    } else if is_short_landscape {
+        let x = ((screen.width() - dock_w) * 0.5).round();
+        let y = (screen.height() - dock_h - 10.0).max(10.0).round();
         (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
     } else {
         match scene.config.dock_position {
@@ -1147,14 +1228,21 @@ pub fn draw_hud(
     };
     let dock_rect = Rect::from_min_size(Pos2::new(dock_x, dock_y), Vec2::new(dock_w, dock_h));
     let hovering_dock_zone = ptr_pos.is_some_and(|p| dock_rect.expand(24.0).contains(p));
-    // In compact mobile mode, yield the bottom player dock whenever the iOS Bottom Sheet is open!
-    let keep_awake = if is_compact && hud.drawer_open {
+    // In compact portrait OR short landscape mobile mode, yield the bottom dock whenever the drawer is open!
+    // On touch devices (Android / compact mobile), give a generous 6.0s idle window before auto-fade
+    // so controls never vanish mid-operation, and wake immediately on any tap.
+    let idle_timeout = if cfg!(target_os = "android") || is_compact || is_short_landscape {
+        6.0
+    } else {
+        3.2
+    };
+    let keep_awake = if (is_compact || is_short_landscape) && hud.drawer_open {
         false
     } else {
         hud.drawer_open
             || !active_playing
             || hovering_dock_zone
-            || hud.last_interaction.elapsed().as_secs_f32() < 3.2
+            || hud.last_interaction.elapsed().as_secs_f32() < idle_timeout
     };
     // Two-phase asymmetric droplet morph for bottom dock:
     // Snappy wake (0.26s) so controls are immediately clickable; poetic unhurried condensation (0.48s) into bottom edge!
@@ -1206,6 +1294,7 @@ pub fn draw_hud(
     visuals.slider_trailing_fill = true;
     ctx.set_visuals(visuals);
 
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut open_files: Option<Vec<PathBuf>> = None;
     let ha = hud.hud_alpha.clamp(0.0, 1.0);
     let _ = fps;
@@ -1698,18 +1787,30 @@ pub fn draw_hud(
             let sheet_y = (screen.height() - sheet_h - 12.0).max(20.0).round();
             let r = Rect::from_min_size(Pos2::new(sheet_x, sheet_y), Vec2::new(drawer_w, sheet_h));
             (r, Pos2::new(r.center().x, screen.bottom() + 10.0), Vec2::new(64.0, 36.0), 28.0_f32)
+        } else if is_short_landscape {
+            // Mobile landscape: full-height right-side Floating Control Center (bottom dock yields cleanly)
+            let pad = 12.0_f32;
+            let drawer_h = (screen.height() - pad * 2.0).max(180.0).round();
+            let drawer_x = (screen.width() - drawer_w - pad).max(pad).round();
+            let r = Rect::from_min_size(Pos2::new(drawer_x, pad), Vec2::new(drawer_w, drawer_h));
+            (r, Pos2::new(screen.right() + 10.0, r.center().y), Vec2::new(32.0, 60.0), 22.0_f32)
         } else {
-            // Desktop right-side Floating Control Center emerging from right screen edge!
             let top_bound = if scene.config.dock_position == DockPosition::TopCenter {
                 dock_rect.bottom() + 18.0
             } else {
                 18.0
             };
             let bot_bound = dock_top_y - 16.0;
-            let max_drawer_h = (bot_bound - top_bound).max(240.0).round();
-            let drawer_h = (screen.height() * 0.62).clamp(280.0, max_drawer_h).round();
-            let drawer_x = (screen.width() - drawer_w - 18.0).round();
-            let drawer_y = (top_bound + ((bot_bound - top_bound) - drawer_h) * 0.5).max(top_bound).round();
+            let max_drawer_h = (bot_bound - top_bound).max(160.0).round();
+            let min_drawer_h = 280.0_f32.min(max_drawer_h);
+            let target_ratio = if screen.height() < 520.0 { 0.88 } else { 0.62 };
+            let drawer_h = (screen.height() * target_ratio)
+                .clamp(min_drawer_h, max_drawer_h)
+                .round();
+            let drawer_x = (screen.width() - drawer_w - 18.0).max(12.0).round();
+            let drawer_y = (top_bound + ((bot_bound - top_bound) - drawer_h) * 0.5)
+                .max(top_bound)
+                .round();
             let r = Rect::from_min_size(Pos2::new(drawer_x, drawer_y), Vec2::new(drawer_w, drawer_h));
             (r, Pos2::new(screen.right() + 10.0, r.center().y), Vec2::new(38.0, 56.0), 26.0_f32)
         };
@@ -1869,12 +1970,19 @@ pub fn draw_hud(
                                                 .stroke(Stroke::NONE)
                                                 .corner_radius(CornerRadius::same(13));
                                                 if ui.add(add_btn).clicked() {
-                                                    open_files = rfd::FileDialog::new()
-                                                        .add_filter(
-                                                            "Audio",
-                                                            &["mp3", "flac", "wav", "ogg", "m4a", "aac"],
-                                                        )
-                                                        .pick_files();
+                                                    #[cfg(not(target_os = "android"))]
+                                                    {
+                                                        open_files = rfd::FileDialog::new()
+                                                            .add_filter(
+                                                                "Audio",
+                                                                &["mp3", "flac", "wav", "ogg", "m4a", "aac"],
+                                                            )
+                                                            .pick_files();
+                                                    }
+                                                    #[cfg(target_os = "android")]
+                                                    {
+                                                        crate::android_bridge::request_open_audio_files();
+                                                    }
                                                 }
                                             });
                                         });
@@ -1885,11 +1993,35 @@ pub fn draw_hud(
                                 if playlist_titles.is_empty() {
                                     ui.add_space(24.0);
                                     ui.vertical_centered(|ui| {
+                                        #[cfg(target_os = "android")]
+                                        let empty_hint = "点击上方「+ 导入音频」选择本地无损音乐\n或开启系统内录联动正在播放的音乐 App";
+                                        #[cfg(not(target_os = "android"))]
+                                        let empty_hint = "拖入 FLAC / WAV / MP3 到窗口\n或点击上方「+ 导入音频」";
                                         ui.label(
-                                            RichText::new("拖入 FLAC / WAV / MP3 到窗口\n或点击上方「+ 导入音频」")
+                                            RichText::new(empty_hint)
                                                 .size(12.0)
                                                 .color(Color32::from_rgba_unmultiplied(185, 195, 212, (da * 135.0) as u8)),
                                         );
+                                        #[cfg(target_os = "android")]
+                                        {
+                                            ui.add_space(10.0);
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("扫描本机音乐库（一键导入）")
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(Color32::from_rgba_unmultiplied(12, 14, 20, (da * 245.0) as u8)),
+                                                    )
+                                                    .fill(Color32::from_rgba_unmultiplied(238, 244, 255, (da * 235.0) as u8))
+                                                    .stroke(Stroke::NONE)
+                                                    .corner_radius(CornerRadius::same(13)),
+                                                )
+                                                .clicked()
+                                            {
+                                                crate::android_bridge::request_scan_local_music();
+                                            }
+                                        }
                                     });
                                 } else {
                                     for (idx, title) in playlist_titles.iter().enumerate() {

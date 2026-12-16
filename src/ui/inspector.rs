@@ -71,6 +71,28 @@ pub fn draw_math_inspector(
                 }
             }
 
+            #[cfg(target_os = "android")]
+            {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("ANDROID 系统与隐私")
+                        .size(10.0)
+                        .strong()
+                        .color(Color32::from_rgba_unmultiplied(168, 182, 208, 175)),
+                );
+                if draw_category_card(
+                    ui,
+                    SettingsPage::AndroidPrivacy,
+                    "权限与音频采集策略",
+                    "通知同步 · 采集模式 · 系统隐私限制",
+                    accent,
+                )
+                .clicked()
+                {
+                    hud.settings_page = SettingsPage::AndroidPrivacy;
+                }
+            }
+
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -89,6 +111,15 @@ pub fn draw_math_inspector(
                     scene.reset_camera();
                 }
             });
+        }
+
+        #[cfg(target_os = "android")]
+        SettingsPage::AndroidPrivacy => {
+            if draw_subpage_header(ui, "权限与音频采集策略", accent) {
+                hud.settings_page = SettingsPage::Root;
+            }
+            ui.add_space(4.0);
+            draw_android_privacy_page(ui, accent, muted_col);
         }
 
         SettingsPage::ColorOptics => {
@@ -623,6 +654,21 @@ fn draw_category_card(
             );
             p.rect_stroke(front, CornerRadius::same(3), st, egui::StrokeKind::Middle);
         }
+        #[cfg(target_os = "android")]
+        SettingsPage::AndroidPrivacy => {
+            // Clean minimal shield outline
+            let pts = vec![
+                Pos2::new(ic.x, ic.y - 7.5),
+                Pos2::new(ic.x + 6.2, ic.y - 4.6),
+                Pos2::new(ic.x + 5.6, ic.y + 1.8),
+                Pos2::new(ic.x, ic.y + 7.5),
+                Pos2::new(ic.x - 5.6, ic.y + 1.8),
+                Pos2::new(ic.x - 6.2, ic.y - 4.6),
+                Pos2::new(ic.x, ic.y - 7.5),
+            ];
+            p.add(egui::Shape::line(pts, st));
+            p.circle_filled(ic, 1.8, icon_col);
+        }
         SettingsPage::DspEngine | SettingsPage::Root => {
             // 4 crisp vertical spectrum equalizer bars
             for (dx, h) in [(-5.4, 6.0), (-1.8, 12.0), (1.8, 8.5), (5.4, 10.5)] {
@@ -702,4 +748,221 @@ fn draw_transfer_curve_plot(
         plot.bottom() - y_cur * plot.height(),
     );
     painter.circle_filled(dot, 4.5, Color32::from_rgb(255, 195, 65));
+}
+
+#[cfg(target_os = "android")]
+fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Color32) {
+    use crate::android_bridge::{self, AndroidCaptureMode};
+
+    let card_frame = || {
+        egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+            .stroke(Stroke::new(
+                0.75_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            ))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+    };
+
+    let draw_perm_row = |ui: &mut egui::Ui,
+                         title: &str,
+                         desc: &str,
+                         granted: bool,
+                         action_label: &str,
+                         on_click: &dyn Fn()| {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(title)
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::from_rgb(246, 249, 255)),
+                        );
+                        let (badge_txt, badge_bg, badge_fg) = if granted {
+                            (
+                                "已授权",
+                                Color32::from_rgba_unmultiplied(64, 210, 130, 42),
+                                Color32::from_rgb(138, 240, 182),
+                            )
+                        } else {
+                            (
+                                "未授权",
+                                Color32::from_rgba_unmultiplied(255, 186, 72, 42),
+                                Color32::from_rgb(255, 212, 132),
+                            )
+                        };
+                        egui::Frame::NONE
+                            .fill(badge_bg)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(badge_txt).size(10.0).color(badge_fg));
+                            });
+                    });
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(desc).size(10.8).color(muted_col)).wrap(),
+                    );
+                });
+            });
+            if !granted {
+                ui.add_space(6.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(action_label)
+                                .size(11.0)
+                                .strong()
+                                .color(Color32::from_rgb(14, 16, 24)),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(240, 245, 255, 232))
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(11)),
+                    )
+                    .clicked()
+                {
+                    on_click();
+                }
+            }
+        });
+    };
+
+    // --- Section 1: System Permissions ---
+    ui.label(
+        RichText::new("一 · 系统隐私权限")
+            .size(11.0)
+            .strong()
+            .color(accent),
+    );
+    ui.add_space(2.0);
+
+    draw_perm_row(
+        ui,
+        "通知使用权（媒体同步）",
+        "读取其他音乐 App 正在播放的歌名、封面与进度；系统设置开启一次后永久生效。",
+        android_bridge::is_notification_listener_enabled(),
+        "前往系统设置开启",
+        &android_bridge::request_notification_listener_permission,
+    );
+    ui.add_space(6.0);
+
+    draw_perm_row(
+        ui,
+        "录音 / 音频分析权限",
+        "用于全局混音 Visualizer(0) 或麦克风环境拾音；仅首次授权一次，后续零弹窗。",
+        android_bridge::is_record_audio_granted(),
+        "授予音频权限",
+        &android_bridge::request_record_audio_permission,
+    );
+    ui.add_space(6.0);
+
+    draw_perm_row(
+        ui,
+        "本机音频读取权限",
+        "用于一键扫描手机本地无损/MP3 曲库（MediaStore），免去每次手动进文件夹。",
+        android_bridge::is_read_audio_granted(),
+        "授权并扫描曲库",
+        &android_bridge::request_scan_local_music,
+    );
+
+    ui.add_space(12.0);
+
+    // --- Section 2: Audio Capture Mode ---
+    ui.label(
+        RichText::new("二 · 实时音频采集模式")
+            .size(11.0)
+            .strong()
+            .color(accent),
+    );
+    ui.add_space(2.0);
+
+    let cur_mode = android_bridge::capture_mode();
+    let modes: &[(AndroidCaptureMode, &str, &str)] = &[
+        (
+            AndroidCaptureMode::GlobalMix,
+            "全局混音 Visualizer(0)（推荐 · 零弹窗）",
+            "读取系统全局混音输出，无需录屏弹窗；部分机型在蓝牙/USB DAC 直出时可能无信号。",
+        ),
+        (
+            AndroidCaptureMode::Microphone,
+            "麦克风环境拾音（零弹窗 · 适合音箱外放）",
+            "采集手机麦克风声音，不受蓝牙或音乐 App 屏蔽限制，适合作为桌面声控光海摆件。",
+        ),
+        (
+            AndroidCaptureMode::PlaybackCapture,
+            "高精度系统内录（48kHz · 需每次确认）",
+            "支持蓝牙耳机与高保真内录；受 Android 隐私政策限制每次必须弹录屏确认框，且部分 App 会屏蔽内录。",
+        ),
+    ];
+
+    for &(mode, title, desc) in modes {
+        let selected = cur_mode == mode;
+        let fill = if selected {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+        };
+        let stroke = if selected {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150))
+        } else {
+            Stroke::new(0.75_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20))
+        };
+        let resp = egui::Frame::NONE
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let dot = if selected { "● " } else { "○ " };
+                    ui.label(
+                        RichText::new(format!("{dot}{title}"))
+                            .size(12.0)
+                            .strong()
+                            .color(if selected {
+                                Color32::from_rgb(250, 252, 255)
+                            } else {
+                                Color32::from_rgb(220, 228, 244)
+                            }),
+                    );
+                });
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(desc).size(10.5).color(muted_col)).wrap());
+            })
+            .response
+            .interact(Sense::click());
+        if resp.clicked() && !selected {
+            android_bridge::set_capture_mode(mode);
+        }
+        ui.add_space(6.0);
+    }
+
+    ui.add_space(8.0);
+
+    // --- Section 3: Android Privacy & Platform Notes ---
+    ui.label(
+        RichText::new("三 · 系统政策与影响说明")
+            .size(11.0)
+            .strong()
+            .color(accent),
+    );
+    ui.add_space(2.0);
+
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let notes = "• Android 14+ 禁止持久化 MediaProjection 录屏令牌，高精度内录每次都需系统弹窗确认。\n\
+                     • 若第三方音乐 App 声明 allowAudioPlaybackCapture=false，内录会输出静音；此时可切至全局混音、麦克风拾音或直接播放本地无损文件。\n\
+                     • 为避免与 Android/HyperOS 系统 HDR 自动提亮冲突，本机已锁定 16-bit 内部渲染 + sRGB 安全输出。";
+        ui.add(egui::Label::new(RichText::new(notes).size(10.5).color(muted_col)).wrap());
+    });
+
+    ui.add_space(8.0);
+    if soft_pill_btn(ui, "打开系统应用权限详情").clicked() {
+        android_bridge::open_app_system_settings();
+    }
 }

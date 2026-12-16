@@ -455,11 +455,11 @@ fn mpris_watcher_loop(
                 } else if ticked {
                     // Fresh tick just arrived. Linux MPRIS Position may lag by roughly half
                     // a poll interval, hence the historical 75 ms compensation. Windows SMTC
-                    // `read_timeline` already extrapolates LastUpdatedTime to "now", so adding
-                    // it again would make lyrics run ~75 ms early.
-                    #[cfg(target_os = "windows")]
+                    // and Android MediaSession already extrapolate LastUpdatedTime to "now",
+                    // so adding it again would make lyrics run ~75 ms early.
+                    #[cfg(any(target_os = "windows", target_os = "android"))]
                     let tick_compensation = 0.0_f64;
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(not(any(target_os = "windows", target_os = "android")))]
                     let tick_compensation = 0.075_f64;
                     let est_true = raw_pos + tick_compensation;
                     let err = est_true - predicted;

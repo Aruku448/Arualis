@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Arualis</string>
+    <string name="media_listener_label">Arualis 媒体同步</string>
+</resources>

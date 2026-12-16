@@ -4,6 +4,14 @@ version = "0.1.0"
 edition = "2021"
 description = "Real-time high-resolution constant-Q 3D audio visualizer and autonomous cinematic music director in Rust & wgpu"
 
+[lib]
+name = "arualis"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "arualis"
+path = "src/main.rs"
+
 [dependencies]
 # Windowing & GPU rendering
 winit = "0.30"
@@ -21,9 +29,7 @@ egui-wgpu = "0.31"
 cpal = "0.15"
 symphonia = { version = "0.5", features = ["all-codecs", "all-formats"] }
 
-# Native file picker & logging
-rfd = "0.15"
-env_logger = "0.11"
+# Logging
 log = "0.4"
 
 # Streaming media integration (album cover color extraction, synced lyrics)
@@ -36,6 +42,17 @@ flate2 = "1"
 # Pinned to the lockfile version; no `api-XX` feature is enabled, so ort-sys targets ORT_API_VERSION=17
 # (any onnxruntime.dll >= 1.17 loads; see WINDOWS_HANDOFF.md for the tested DLL versions).
 ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "cuda"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Native desktop file picker & console logger
+rfd = "0.15"
+env_logger = "0.11"
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", features = ["android-game-activity"] }
+android_logger = "0.14"
+jni = "0.21"
+ndk-context = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Linux MPRIS2 D-Bus media player integration

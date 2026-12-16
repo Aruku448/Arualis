@@ -218,24 +218,53 @@ impl AmllLyricsRenderer {
         self.interlude_scale = self.interlude_scale.clamp(0.0, 1.15);
 
         let screen = ctx.screen_rect();
-        let stage_w = (avail_width * 0.84).clamp(360.0, 1040.0).min((avail_width - 28.0).max(320.0));
-        let stage_top = (screen.height() * 0.08).clamp(48.0, 96.0) + stage_y_offset;
-        let stage_h = 256.0_f32;
+        let is_portrait = screen.height() > screen.width() * 1.15;
+        let is_short_landscape = !is_portrait && screen.height() < 480.0;
+
+        let (stage_w, stage_top, stage_h, anchor_ratio) = if is_portrait {
+            // Portrait mobile: generous vertical stage in the open upper sky, clear of notch/status bar
+            let w = (avail_width - 36.0).clamp(220.0, 560.0);
+            let top = (screen.height() * 0.13).clamp(78.0, 140.0) + stage_y_offset;
+            let h = (screen.height() * 0.36).clamp(260.0, 380.0);
+            (w, top, h, 0.42_f32)
+        } else if is_short_landscape {
+            // Landscape mobile: compact vertical stage above the bottom dock so lyrics never overlap controls
+            let w = (avail_width * 0.86)
+                .clamp(280.0, 760.0)
+                .min((avail_width - 28.0).max(240.0));
+            let top = (screen.height() * 0.05).clamp(16.0, 42.0) + stage_y_offset;
+            let h = (screen.height() * 0.52).clamp(150.0, 220.0);
+            (w, top, h, 0.42_f32)
+        } else {
+            let w = (avail_width * 0.84)
+                .clamp(360.0, 1040.0)
+                .min((avail_width - 28.0).max(320.0));
+            let top = (screen.height() * 0.08).clamp(48.0, 96.0) + stage_y_offset;
+            (w, top, 256.0_f32, 106.0 / 256.0)
+        };
         let stage_rect = Rect::from_min_size(
             Pos2::new((avail_width - stage_w) * 0.5, stage_top),
             Vec2::new(stage_w, stage_h),
         );
 
-        let anchor_y = stage_rect.top() + 106.0;
+        let anchor_y = stage_rect.top() + stage_h * anchor_ratio;
         let center_x = stage_rect.center().x;
 
+        let line_scale_hint = if is_portrait {
+            (stage_w / 420.0).clamp(0.76, 0.96)
+        } else if is_short_landscape {
+            0.84
+        } else {
+            1.0
+        };
         let anchor_idx = active.unwrap_or(0);
         let line_height = |i: usize| -> f32 {
-            if show_translation && lyrics.lines[i].translation.is_some() {
+            let base = if show_translation && lyrics.lines[i].translation.is_some() {
                 68.0
             } else {
                 46.0
-            }
+            };
+            base * line_scale_hint
         };
 
         let mut target_ys = vec![0.0_f32; lyrics.lines.len()];
@@ -269,10 +298,10 @@ impl AmllLyricsRenderer {
             } else {
                 match rel {
                     0 => (1.00, 1.00, 0.0),
-                    -1 => (0.84, 0.28, 1.4),
-                    1 => (0.87, 0.44, 1.2),
-                    2 => (0.80, 0.16, 2.3),
-                    _ => (0.76, 0.0, 3.0),
+                    -1 => (0.84, 0.28, 1.35),
+                    1 => (0.87, 0.44, 1.15),
+                    2 => (0.81, 0.18, 1.85),
+                    _ => (0.76, 0.0, 2.4),
                 }
             };
 
@@ -300,7 +329,7 @@ impl AmllLyricsRenderer {
         ));
         let painter = painter.with_clip_rect(stage_rect);
 
-        let max_line_w = (stage_w - 36.0).max(260.0);
+        let max_line_w = (stage_w - 28.0).max(200.0);
         let lo = anchor_idx.saturating_sub(2);
         let hi = (anchor_idx + 4).min(lyrics.lines.len());
         for i in lo..hi {
@@ -319,7 +348,7 @@ impl AmllLyricsRenderer {
             let is_active = active == Some(i) && interlude.is_none();
             // Always rasterize at a single fixed crisp font size (30.0 pt) and apply `sp.scale`
             // via pure GPU floating-point vertex scaling — ZERO font-atlas thrashing or 1px size snaps!
-            let main_font = FontId::new(30.0, FontFamily::Proportional);
+            let main_font = FontId::new(30.0 * line_scale_hint, FontFamily::Proportional);
             // Smoothly auto-fit ultra-long lines inside `max_line_w` so characters NEVER clip!
             let raw_main_w = painter
                 .layout_no_wrap(line.text.clone(), main_font.clone(), Color32::WHITE)
@@ -525,54 +554,118 @@ fn draw_verbatim_line(
         let word_scale = scale * (1.0 + 0.045 * pop);
         let word_center = Pos2::new(cur_x + ww * 0.5, y + lift_y);
 
-        // 1. Unsung dim base text
         let dim_col = Color32::from_rgba_unmultiplied(
             215,
             228,
             245,
             (line_alpha * 0.36 * 255.0) as u8,
         );
-        draw_shadowed_scaled_text(
-            painter,
-            word_center,
-            &w.text,
-            font.clone(),
-            dim_col,
-            word_scale,
-            line_alpha * 0.55,
-        );
+        let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (line_alpha * 255.0) as u8);
+        let pad_x = (ww * 0.14).max(6.0);
 
-        // 2. Clipped left-to-right luminous swept overlay (true sub-pixel GPU clip rect @ 180 Hz!)
-        if wp > 0.002 {
-            let sweep_right = cur_x + ww * (wp * 1.02).min(1.0);
-            let sweep_rect = Rect::from_min_max(
-                Pos2::new(cur_x - 4.0, y - 36.0),
-                Pos2::new(sweep_right, y + 36.0),
+        if wp <= 0.002 {
+            // Unsung: draw dim base only (no dual-layer overlap)
+            draw_shadowed_scaled_text(
+                painter,
+                word_center,
+                &w.text,
+                font.clone(),
+                dim_col,
+                word_scale,
+                line_alpha * 0.55,
+            );
+        } else if wp >= 0.995 {
+            // Fully sung: draw crisp luminous foreground only (zero dim-layer bleed!)
+            draw_shadowed_scaled_text(
+                painter,
+                word_center,
+                &w.text,
+                font.clone(),
+                lit_col,
+                word_scale,
+                line_alpha,
+            );
+        } else {
+            // Active sweep: strictly complementary left (lit) and right (dim) clip rects -> ZERO overlap!
+            let sweep_x = cur_x + ww * wp;
+            let right_rect = Rect::from_min_max(
+                Pos2::new(sweep_x, y - 42.0),
+                Pos2::new(cur_x + ww + pad_x, y + 42.0),
             )
             .intersect(stage_clip);
+            let right_painter = painter.with_clip_rect(right_rect);
+            draw_shadowed_scaled_text(
+                &right_painter,
+                word_center,
+                &w.text,
+                font.clone(),
+                dim_col,
+                word_scale,
+                line_alpha * 0.55,
+            );
 
-            let sweep_painter = painter.with_clip_rect(sweep_rect);
+            let left_rect = Rect::from_min_max(
+                Pos2::new(cur_x - pad_x, y - 42.0),
+                Pos2::new(sweep_x, y + 42.0),
+            )
+            .intersect(stage_clip);
+            let left_painter = painter.with_clip_rect(left_rect);
             if pop > 0.01 {
-                let glow_col = Color32::from_rgba_unmultiplied(
-                    (accent_rgb[0].clamp(0.35, 1.0) * 255.0) as u8,
-                    (accent_rgb[1].clamp(0.35, 1.0) * 255.0) as u8,
-                    (accent_rgb[2].clamp(0.35, 1.0) * 255.0) as u8,
-                    (pop * line_alpha * 105.0) as u8,
-                );
-                draw_scaled_text_gpu(
-                    &sweep_painter,
+                draw_soft_glow_halo(
+                    &left_painter,
                     word_center,
                     &w.text,
-                    font.clone(),
-                    glow_col,
-                    word_scale * 1.03,
+                    font,
+                    word_scale,
+                    pop * line_alpha * 0.38,
+                    accent_rgb,
                 );
             }
-            let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (line_alpha * 255.0) as u8);
-            draw_scaled_text_gpu(&sweep_painter, word_center, &w.text, font.clone(), lit_col, word_scale);
+            draw_shadowed_scaled_text(
+                &left_painter,
+                word_center,
+                &w.text,
+                font.clone(),
+                lit_col,
+                word_scale,
+                line_alpha,
+            );
         }
 
         cur_x += ww;
+    }
+}
+
+/// Soft same-size 4-tap luminous bloom halo (zero mismatched-scale ghosting!).
+fn draw_soft_glow_halo(
+    painter: &egui::Painter,
+    pos: Pos2,
+    text: &str,
+    font: &FontId,
+    scale: f32,
+    strength: f32,
+    accent_rgb: [f32; 3],
+) {
+    let a = (strength.clamp(0.0, 1.0) * 68.0) as u8;
+    if a < 2 {
+        return;
+    }
+    let glow_col = Color32::from_rgba_unmultiplied(
+        (accent_rgb[0].clamp(0.35, 1.0) * 255.0) as u8,
+        (accent_rgb[1].clamp(0.35, 1.0) * 255.0) as u8,
+        (accent_rgb[2].clamp(0.35, 1.0) * 255.0) as u8,
+        a,
+    );
+    let r = 1.15 * scale;
+    for (ox, oy) in [(-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r)] {
+        draw_scaled_text_gpu(
+            painter,
+            Pos2::new(pos.x + ox, pos.y + oy),
+            text,
+            font.clone(),
+            glow_col,
+            scale,
+        );
     }
 }
 
@@ -586,20 +679,7 @@ fn draw_full_active_line(
     alpha: f32,
     accent_rgb: [f32; 3],
 ) {
-    let glow_col = Color32::from_rgba_unmultiplied(
-        (accent_rgb[0].clamp(0.35, 1.0) * 255.0) as u8,
-        (accent_rgb[1].clamp(0.35, 1.0) * 255.0) as u8,
-        (accent_rgb[2].clamp(0.35, 1.0) * 255.0) as u8,
-        (alpha * 60.0) as u8,
-    );
-    draw_scaled_text_gpu(
-        painter,
-        Pos2::new(pos.x, pos.y + 0.5),
-        text,
-        font.clone(),
-        glow_col,
-        scale * 1.02,
-    );
+    draw_soft_glow_halo(painter, pos, text, font, scale, alpha * 0.42, accent_rgb);
     let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (alpha * 255.0) as u8);
     draw_shadowed_scaled_text(painter, pos, text, font.clone(), lit_col, scale, alpha);
 }
@@ -623,32 +703,32 @@ fn draw_swept_line(
     let x0 = center_x - w * 0.5;
     let pos = Pos2::new(center_x, y);
 
-    // Dim unsung base
     let dim_col = Color32::from_rgba_unmultiplied(212, 226, 244, (alpha * 0.42 * 255.0) as u8);
-    draw_shadowed_scaled_text(painter, pos, text, font.clone(), dim_col, scale, alpha * 0.65);
-
-    // Swept luminous foreground
+    let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (alpha * 255.0) as u8);
     let sweep_x = x0 + w * smootherstep(progress);
-    let sweep_rect = Rect::from_min_max(
-        Pos2::new(x0 - 4.0, y - 34.0),
-        Pos2::new(sweep_x, y + 34.0),
+
+    // Strictly complementary right (dim) and left (lit) clip rects -> ZERO dual-layer overlap!
+    let right_rect = Rect::from_min_max(
+        Pos2::new(sweep_x, y - 38.0),
+        Pos2::new(x0 + w + 8.0, y + 38.0),
     )
     .intersect(stage_clip);
+    let right_painter = painter.with_clip_rect(right_rect);
+    draw_shadowed_scaled_text(&right_painter, pos, text, font.clone(), dim_col, scale, alpha * 0.65);
 
-    let sweep_painter = painter.with_clip_rect(sweep_rect);
-    let glow_col = Color32::from_rgba_unmultiplied(
-        (accent_rgb[0].clamp(0.35, 1.0) * 255.0) as u8,
-        (accent_rgb[1].clamp(0.35, 1.0) * 255.0) as u8,
-        (accent_rgb[2].clamp(0.35, 1.0) * 255.0) as u8,
-        (alpha * 55.0) as u8,
-    );
-    draw_scaled_text_gpu(&sweep_painter, Pos2::new(pos.x, pos.y + 0.5), text, font.clone(), glow_col, scale);
-    let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (alpha * 255.0) as u8);
-    draw_scaled_text_gpu(&sweep_painter, pos, text, font.clone(), lit_col, scale);
+    let left_rect = Rect::from_min_max(
+        Pos2::new(x0 - 8.0, y - 38.0),
+        Pos2::new(sweep_x, y + 38.0),
+    )
+    .intersect(stage_clip);
+    let left_painter = painter.with_clip_rect(left_rect);
+    draw_soft_glow_halo(&left_painter, pos, text, font, scale, alpha * 0.34, accent_rgb);
+    draw_shadowed_scaled_text(&left_painter, pos, text, font.clone(), lit_col, scale, alpha);
 }
 
-/// Simulate Apple Music distance-based optical soft blur using a 4-tap radial bokeh halo
-/// rendered with pure GPU vertex scaling (zero font-size snapping while scrolling!).
+/// Simulate Apple Music distance-based optical soft blur using a unified dual-ring 8-tap
+/// Gaussian-like radial bokeh across all out-of-focus lines (-1, +1, +2) with continuous
+/// core-sharpness falloff (zero 4-corner split-ghost artifacts and zero threshold snaps!).
 fn draw_blurred_text(
     painter: &egui::Painter,
     pos: Pos2,
@@ -663,20 +743,44 @@ fn draw_blurred_text(
         draw_shadowed_scaled_text(painter, pos, text, font, col, scale, alpha);
         return;
     }
-    let tap_a = (alpha * 0.24 * 255.0).clamp(0.0, 120.0) as u8;
-    let tap_col = Color32::from_rgba_unmultiplied(200, 216, 236, tap_a);
     let r = blur_radius;
-    for (ox, oy) in [(-r, -r * 0.7), (r, -r * 0.7), (-r, r * 0.7), (r, r * 0.7)] {
+    let blur_t = ((r - 0.35) / 1.8).clamp(0.0, 1.0);
+    let r_in = r * 0.48;
+    let r_out = r * 0.94;
+
+    let in_a = (alpha * 0.21 * 255.0).clamp(0.0, 115.0) as u8;
+    let out_a = (alpha * (0.12 + 0.03 * blur_t) * 255.0).clamp(0.0, 95.0) as u8;
+    let core_w = 0.38 - 0.20 * blur_t;
+    let core_a = (alpha * core_w * 255.0).clamp(0.0, 180.0) as u8;
+
+    let in_col = Color32::from_rgba_unmultiplied(204, 218, 238, in_a);
+    let out_col = Color32::from_rgba_unmultiplied(196, 212, 234, out_a);
+    let core_col = Color32::from_rgba_unmultiplied(212, 226, 242, core_a);
+
+    // Outer diagonal ring (soft bokeh skirt)
+    let d = r_out * 0.707;
+    for (ox, oy) in [(-d, -d * 0.85), (d, -d * 0.85), (-d, d * 0.85), (d, d * 0.85)] {
         draw_scaled_text_gpu(
             painter,
             Pos2::new(pos.x + ox, pos.y + oy),
             text,
             font.clone(),
-            tap_col,
+            out_col,
             scale,
         );
     }
-    let core_col = Color32::from_rgba_unmultiplied(212, 226, 242, (alpha * 0.48 * 255.0) as u8);
+    // Inner cardinal ring (fills gaps between outer taps so glyphs stay cohesive)
+    for (ox, oy) in [(-r_in, 0.0), (r_in, 0.0), (0.0, -r_in * 0.85), (0.0, r_in * 0.85)] {
+        draw_scaled_text_gpu(
+            painter,
+            Pos2::new(pos.x + ox, pos.y + oy),
+            text,
+            font.clone(),
+            in_col,
+            scale,
+        );
+    }
+    // Attenuated center core (smoothly softens as blur_radius grows)
     draw_scaled_text_gpu(painter, pos, text, font, core_col, scale);
 }
 
@@ -881,43 +985,73 @@ fn draw_pseudo_verbatim_line(
             245,
             (line_alpha * 0.38 * 255.0) as u8,
         );
-        draw_shadowed_scaled_text(
-            painter,
-            word_center,
-            txt,
-            font.clone(),
-            dim_col,
-            word_scale,
-            line_alpha * 0.55,
-        );
+        let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (line_alpha * 255.0) as u8);
+        let pad_x = (ww * 0.14).max(6.0);
 
-        if wp > 0.002 {
-            let sweep_right = cur_x + ww * (wp * 1.02).min(1.0);
-            let sweep_rect = Rect::from_min_max(
-                Pos2::new(cur_x - 3.0, y - 36.0),
-                Pos2::new(sweep_right, y + 36.0),
+        if wp <= 0.002 {
+            draw_shadowed_scaled_text(
+                painter,
+                word_center,
+                txt,
+                font.clone(),
+                dim_col,
+                word_scale,
+                line_alpha * 0.55,
+            );
+        } else if wp >= 0.995 {
+            draw_shadowed_scaled_text(
+                painter,
+                word_center,
+                txt,
+                font.clone(),
+                lit_col,
+                word_scale,
+                line_alpha,
+            );
+        } else {
+            let sweep_x = cur_x + ww * wp;
+            let right_rect = Rect::from_min_max(
+                Pos2::new(sweep_x, y - 42.0),
+                Pos2::new(cur_x + ww + pad_x, y + 42.0),
             )
             .intersect(stage_clip);
+            let right_painter = painter.with_clip_rect(right_rect);
+            draw_shadowed_scaled_text(
+                &right_painter,
+                word_center,
+                txt,
+                font.clone(),
+                dim_col,
+                word_scale,
+                line_alpha * 0.55,
+            );
 
-            let sweep_painter = painter.with_clip_rect(sweep_rect);
+            let left_rect = Rect::from_min_max(
+                Pos2::new(cur_x - pad_x, y - 42.0),
+                Pos2::new(sweep_x, y + 42.0),
+            )
+            .intersect(stage_clip);
+            let left_painter = painter.with_clip_rect(left_rect);
             if pop > 0.01 {
-                let glow_col = Color32::from_rgba_unmultiplied(
-                    (accent_rgb[0].clamp(0.35, 1.0) * 255.0) as u8,
-                    (accent_rgb[1].clamp(0.35, 1.0) * 255.0) as u8,
-                    (accent_rgb[2].clamp(0.35, 1.0) * 255.0) as u8,
-                    (pop * line_alpha * 95.0) as u8,
-                );
-                draw_scaled_text_gpu(
-                    &sweep_painter,
+                draw_soft_glow_halo(
+                    &left_painter,
                     word_center,
                     txt,
-                    font.clone(),
-                    glow_col,
-                    word_scale * 1.03,
+                    font,
+                    word_scale,
+                    pop * line_alpha * 0.36,
+                    accent_rgb,
                 );
             }
-            let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (line_alpha * 255.0) as u8);
-            draw_scaled_text_gpu(&sweep_painter, word_center, txt, font.clone(), lit_col, word_scale);
+            draw_shadowed_scaled_text(
+                &left_painter,
+                word_center,
+                txt,
+                font.clone(),
+                lit_col,
+                word_scale,
+                line_alpha,
+            );
         }
 
         cur_x += ww;
