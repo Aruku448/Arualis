@@ -815,14 +815,19 @@ impl CameraDirector {
                 && !stanza_entry_cut
                 && self.shot_elapsed < self.shot_duration * 1.15;
 
-            if climax_cut
-                || calm_exhale_cut
-                || stanza_entry_cut
-                || (!hold_buildup && (lyric_couplet_cut || instrumental_beat_cut || max_cap_cut))
+            // Never hard-cut mid-sentence while a vocal lyric line is actively being sung!
+            let mid_vocal_phrase = in_active_lyrics && !lyric_changed;
+
+            if !mid_vocal_phrase
+                && (climax_cut
+                    || calm_exhale_cut
+                    || stanza_entry_cut
+                    || (!hold_buildup && (lyric_couplet_cut || instrumental_beat_cut || max_cap_cut)))
             {
                 let next = self.choose_next_shot(self.emotion, climax_cut, track_progress);
                 self.begin_shot(next, pace);
-                hard_cut = true;
+                // In contemplative Long-shot pace, glide smoothly between shots instead of snapping!
+                hard_cut = pace != CameraSequencePace::Long;
             }
         }
 

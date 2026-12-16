@@ -13,3 +13,6 @@ Thumbs.db
 # Local temporary / log files
 *.log
 *.tmp
+
+# Local album remake assets (copyrighted booklet scans)
+/assets/kairo_remake/
