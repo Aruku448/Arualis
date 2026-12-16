@@ -1,69 +1,74 @@
 # Arualis
 
-A native, high-resolution 3D HDR audio visualizer, autonomous cinematic camera director, and 180 Hz verbatim lyrics player built in **Rust** and **`wgpu`**.
+基于 **Rust + wgpu** 开发的原生实时 3D 音频视觉播放器，面向高刷新率与 HDR 显示器，支持本地无损音频播放与 Linux MPRIS2 系统媒体源联动。
 
-## Highlights
+---
 
-- **High-Resolution Constant-Q Semitone DSP** (`src/dsp/`)
-  - 127 to 175 logarithmic semitone bands with `f64` filter states supporting native **44.1 / 48 / 96 / 192 / 384 kHz+** audio without forced downsampling.
-  - Selectable resonator topologies (Biquad 0 dB-Peak, Symplectic 2-Pole, Complex Analytic Phasor), piecewise / $C^1$-smooth transfer curves, and stereo M/S center-vocal detection.
-  - Lock-free Seqlock `SpectrumBridge` + persistent fractional-lag Comb-Autocorrelation Tempogram BPM estimator.
+## 核心特性
 
-- **BT.2020 Linear Light & Native HDR Rendering** (`src/render/`, `src/visual/`)
-  - `155 × 77` 3D horizon photon sea with activity-driven saturation, aligned horizon laser pillars, mirror floor reflections, sparse volumetric aurora, and transient-driven ballistic embers.
-  - 4-mip Jimenez/Tent dual-filter pyramid Bloom, exact **AgX** tone mapping for both SDR (`Rec.709`) and Native **HDR (`Rgba16Float` scRGB)**, calm album-atmosphere sky wash, and GPU radial album color-infusion wavefronts.
-  - Per-track 3-axis color grading (distinct hue, cover-chord quadrant, and saturation even within the same album) + post-interlude climax color surge.
+### 声学驱动的 3D 光海与原生 HDR
+Arualis 内置自研的常数 Q 半音谐振滤波器组，支持原生 **44.1 kHz – 384 kHz+** 采样率输入，无需强制重采样。搭配双速率临界阻尼弹簧和弹性波模型，音频的频段能量、瞬态起音与衰减余韵会被实时映射为三维空间中的光点与光柱。
 
-- **Autonomous Cinematic Camera Director** (`src/visual/camera.rs`)
-  - 16 curated shots (Wide, Compressed Telephoto `32°–41°`, and 3-act Showstopper One-Takes) driven by musical emotion, album cover mood, lyric phrasing, and continuity rules.
-  - Bounded elastic manual orbit & zoom that suppresses automatic cuts while interacting and smoothly resumes the director after 2.8s of stillness (never overwriting your chosen pacing mode).
+整个渲染管线运行在 **Linear BT.2020 16-bit HDR** 色彩空间中，经过四级双滤波辉光金字塔与 AgX 色调映射输出。在 Linux Wayland/KWin 环境下可直接输出原生高刷线性 HDR，暗部纯净，高亮辉光过渡平滑。
 
-- **180 Hz Verbatim Lyrics & Dual-Edition Alignment** (`src/ui/lyrics.rs`, `src/streaming/`)
-  - 6-tier verbatim-first lyric waterfall: AMLL TTML DB → NetEase YRC + `tlyric` → Kugou KRC (XOR + zlib) → NetEase LRC → LRCLIB, plus local sidecar & embedded tag support.
-  - **Lite Edition (default)**: HPSS + 5-harmonic singing pitch salience + Viterbi DP offline alignment + real-time M/S vocal elastic time-warp with Kanji+Furigana unification.
-  - **Model Edition (`--features onnx-align`)**: GPU-accelerated (`ROCm` / `CUDA` / `DirectML` → `CPU` fallback) **SenseVoice-Small INT8** CTC forced alignment with two-stage instant takeover and self-learning streaming alignment cache.
-  - True 180 Hz GPU sub-pixel vertex-scaled animations, auto-fit ultra-long lines, robust median-offset bilingual translation matching, and translation toggle.
+### 封面取色与自主运镜导演
+切歌时，程序会自动从专辑封面提取主体色、氛围色以及冷暖与对比度特征，统一驱动天幕背景、3D 光海与界面色调。同一张专辑内的不同曲目会自动施加轻微的色相与饱和度偏移，长间奏后的副歌段也会相应抬升色彩张力。
 
-- **Adaptive Desktop & Mobile Frosted-Glass UI** (`src/ui/`)
-  - Borderless album-tinted wide-diffusion GPU frosted glass (`mip3` 1/16-res watercolor blur) with two-phase droplet morphing into screen borders.
-  - 5 selectable desktop dock positions (including OS-Dock-safe raised & top modes) + automatic **Mobile / Portrait** layout (vertical album gallery, 3-tier thumb dock, and iOS-style bottom sheet).
-  - Click album cover to raise the active MPRIS media player (or open local queue); right-click to copy `Title - Artist`; drag progress bar to seek both local and streaming MPRIS2 players.
-  - Monitor-native refresh-rate frame pacing (`PresentMode::Mailbox` + `ControlFlow::WaitUntil`), zero-copy `Arc` frame snapshots, and lazy `cpal` output stream.
+内置的运镜导演会根据实时估算的 BPM、乐段能量与歌词节奏自动切换机位，提供长镜抒情、动态乐句等节奏模式，并尽量避开正在演唱的唱句切镜。播放时可随时用鼠标在限定范围内自由拖拽、缩放视角，操作期间自动暂停自动运镜，松手后平滑恢复。
 
-## Quick Start
+### 高刷双语逐字歌词与双版本对齐
+歌词层采用原生 GPU 绘制，完整匹配显示器原生刷新率（实测可稳定跑满 **180 Hz**），支持逐行错峰弹簧滚动、左至右扫光、非当前行景深模糊、超长行字号自适应以及双语译文的时间轴校准。
 
-### Lite Edition (zero external model dependencies)
+针对本地曲库和仅有逐行 LRC 的歌曲，提供两个编译版本：
+- **Lite 轻量版（默认）**：无外部模型依赖，结合实时中置人声弹性时间规整与离线 Stereo M/S HPSS + Viterbi 音节对齐，边播边算，算完平滑接管滚动。
+- **ONNX 模型版（`--features onnx-align`）**：集成本地 SenseVoice-Small INT8 CTC 强制对齐模型，支持 GPU 加速与 CPU 自动回退，并附带本地对齐结果缓存。
+
+### 克制的自适应界面与 Hi-Fi 音频兼容
+控制栏与设置面板采用无边框大半径毛玻璃与两段式水滴形收放动效，提供桌面端多种停靠位置（可避开系统 Dock）以及超窄竖屏移动端布局。前奏、间奏封面展示与歌词进场共用一套节拍状态机，入唱前自动退场，互不遮挡。
+
+外部媒体源支持方面，可通过 MPRIS2 直接控制播放器与拖拽进度条，点击封面可拉起对应媒体源，右键可复制曲目信息。音频输出采用惰性管理策略，仅在播放本地文件时占用输出流，避免触发外部 **192 kHz Hi-Fi DAC** 的采样率重置或退出断音。
+
+---
+
+## 快速开始
+
+### Lite 轻量版（零外部模型依赖）
 
 ```bash
 cargo run --release
 ```
 
-### Model Edition (with SenseVoice-Small INT8 ONNX CTC alignment)
+### ONNX 模型版（带本地 CTC 逐字强制对齐）
 
-Place `model.int8.onnx` and `tokens.txt` under `~/.local/share/arualis/models/sensevoice-small-int8/`, then build and run:
+将 `model.int8.onnx` 与 `tokens.txt` 放入 `~/.local/share/arualis/models/sensevoice-small-int8/` 目录后编译运行：
 
 ```bash
 cargo run --release --features onnx-align
 ```
 
-Or pass local audio files directly (FLAC / WAV / MP3 / OGG / M4A / AAC):
+也可以直接传入本地音频文件（支持 FLAC / WAV / MP3 / OGG / M4A / AAC）：
 
 ```bash
 cargo run --release --features onnx-align -- /path/to/track.flac
 ```
 
-## Shortcuts
+---
 
-- `Space` — Play / Pause
-- `A` / `D` — Previous / Next track
-- `N` — Cut to next camera shot
-- `C` — Reset manual camera offset
-- `P` — Toggle Control Center (Queue tab)
-- `M` — Toggle Control Center (Studio / Settings tab)
-- `L` — Open local audio files
-- `H` — Toggle Zen / HUD-free mode
-- Mouse drag / scroll — Bounded orbit & zoom (auto-resumes director after 2.8s)
-- Left-click / Right-click album cover — Raise media player / Copy track info
+## 常用快捷键
+
+| 按键 / 操作 | 功能 |
+| :--- | :--- |
+| `Space` | 播放 / 暂停 |
+| `A` / `D` | 上一曲 / 下一曲 |
+| `N` | 切换至下一个导演机位 |
+| `C` | 重置手动相机偏移 |
+| `P` / `M` | 打开控制中心（播放队列 / 声学与视觉设置） |
+| `L` | 打开本地音频文件 |
+| `H` | 切换无界面禅模式 |
+| 鼠标拖拽 / 滚轮 | 限定范围内自由旋转与缩放（松手 2.8 秒后自动恢复导演运镜） |
+| 左键 / 右键专辑封面 | 拉起当前媒体源 / 复制曲目信息 |
+
+---
 
 ## License
 
