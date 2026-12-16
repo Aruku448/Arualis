@@ -147,17 +147,30 @@ impl Default for HudState {
     }
 }
 
-/// Discover and load installed system `.ttf`/`.ttc` fonts (Sans + CJK + Monospace)
-/// so Chinese/Japanese/Korean track titles and UI text render crisply with zero `□□` tofu.
+/// Discover and load installed system `.ttf`/`.ttc` fonts as a multi-script fallback chain
+/// (Latin/Cyrillic/Greek -> Simplified Chinese -> Korean Hangul -> Japanese -> Traditional Chinese
+/// -> Thai/Indic/Symbols) so multilingual track titles & lyrics render crisply with zero `□□` tofu.
 /// Note: `egui`'s `ab_glyph` rasterizer requires TrueType outlines (CFF `.otf` fails silently).
 pub fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    let mut seen_paths = std::collections::HashSet::<String>::new();
+    let mut loaded_summary: Vec<String> = Vec::new();
 
     let mut load_font = |key: &str, path: &PathBuf| -> bool {
+        let norm = path.to_string_lossy().to_ascii_lowercase();
+        if !seen_paths.insert(norm) {
+            return false;
+        }
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data
                 .insert(key.to_string(), FontData::from_owned(bytes).into());
+            loaded_summary.push(format!(
+                "{key}={}",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("?")
+            ));
             true
         } else {
             false
@@ -165,7 +178,7 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     };
 
     #[cfg(target_os = "windows")]
-    let (sans_font, cjk_font) = {
+    let (sans_font, fallback_fonts): (Option<PathBuf>, Vec<(&'static str, PathBuf)>) = {
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             if !local.trim().is_empty() {
@@ -195,25 +208,72 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         };
 
         let sans = find_first(&["segoeui.ttf", "arial.ttf", "calibri.ttf", "tahoma.ttf"]);
-        let cjk = find_first(&[
-            "msyh.ttc",
-            "msyh.ttf",
-            "YuGothR.ttc",
-            "simhei.ttf",
-            "simsun.ttc",
-            "meiryo.ttc",
-            "malgun.ttf",
-            "NotoSansSC-Regular.ttf",
-            "NotoSansCJK-Regular.ttc",
-            "wqy-microhei.ttc",
-            "wqy-zenhei.ttc",
-            "DroidSansFallbackFull.ttf",
-        ]);
-        (sans, cjk)
+        let slots: &[(&'static str, &[&str])] = &[
+            // Simplified Chinese
+            (
+                "sys_zh_sc",
+                &[
+                    "msyh.ttc",
+                    "msyh.ttf",
+                    "simhei.ttf",
+                    "simsun.ttc",
+                    "NotoSansSC-Regular.ttf",
+                    "NotoSansCJK-Regular.ttc",
+                    "wqy-microhei.ttc",
+                    "wqy-zenhei.ttc",
+                    "DroidSansFallbackFull.ttf",
+                ],
+            ),
+            // Korean Hangul (Malgun Gothic is bundled with Windows 7/8/10/11)
+            (
+                "sys_ko",
+                &[
+                    "malgun.ttf",
+                    "gulim.ttc",
+                    "batang.ttc",
+                    "NotoSansKR-Regular.ttf",
+                    "NotoSansCJK-Regular.ttc",
+                ],
+            ),
+            // Japanese Kana & JIS Kanji
+            (
+                "sys_ja",
+                &[
+                    "YuGothR.ttc",
+                    "YuGothM.ttc",
+                    "meiryo.ttc",
+                    "msgothic.ttc",
+                    "NotoSansJP-Regular.ttf",
+                    "NotoSansCJK-Regular.ttc",
+                ],
+            ),
+            // Traditional Chinese (fills HK/TW glyphs missing from msyh)
+            (
+                "sys_zh_tc",
+                &[
+                    "msjh.ttc",
+                    "msjh.ttf",
+                    "mingliu.ttc",
+                    "NotoSansTC-Regular.ttf",
+                ],
+            ),
+            // Thai / Lao / Khmer, Indic scripts, and musical/UI symbols
+            ("sys_th", &["leelawui.ttf", "tahoma.ttf"]),
+            ("sys_indic", &["Nirmala.ttf"]),
+            ("sys_sym", &["seguisym.ttf"]),
+        ];
+
+        let mut list = Vec::new();
+        for &(key, candidates) in slots {
+            if let Some(p) = find_first(candidates) {
+                list.push((key, p));
+            }
+        }
+        (sans, list)
     };
 
     #[cfg(not(target_os = "windows"))]
-    let (sans_font, cjk_font) = {
+    let (sans_font, fallback_fonts): (Option<PathBuf>, Vec<(&'static str, PathBuf)>) = {
         let query_fc_match = |pattern: &str| -> Option<PathBuf> {
             let out = Command::new("fc-match")
                 .args(["-f", "%{file}\n", pattern])
@@ -226,10 +286,10 @@ pub fn install_system_fonts(ctx: &egui::Context) {
             if s.is_empty() { None } else { Some(PathBuf::from(s)) }
         };
 
-        // Find a TrueType (.ttf) CJK font via `fc-list :lang=zh` (preferring Regular weight)
-        let find_cjk_ttf = || -> Option<PathBuf> {
+        // Find a TrueType (.ttf/.ttc) font for a given fontconfig language tag (preferring Regular)
+        let find_lang_ttf = |lang_query: &str, fallbacks: &[&str]| -> Option<PathBuf> {
             if let Ok(out) = Command::new("fc-list")
-                .args([":lang=zh", "file"])
+                .args([lang_query, "file"])
                 .output()
             {
                 if out.status.success() {
@@ -238,16 +298,20 @@ pub fn install_system_fonts(ctx: &egui::Context) {
                         .lines()
                         .filter_map(|l| l.split(':').next())
                         .map(|p| p.trim())
-                        .filter(|p| p.to_ascii_lowercase().ends_with(".ttf"))
+                        .filter(|p| {
+                            let lower = p.to_ascii_lowercase();
+                            lower.ends_with(".ttf") || lower.ends_with(".ttc")
+                        })
                         .map(PathBuf::from)
                         .collect();
-                    // Prefer Regular, non-italic, non-bold weights first
+                    // Prefer .ttf + Regular, non-italic, non-bold weights first
                     ttf_paths.sort_by_key(|p| {
                         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
                         let mut score = 10;
+                        if name.ends_with(".ttc") { score += 1; }
                         if name.contains("regular") { score -= 6; }
                         if name.contains("italic") { score += 5; }
-                        if name.contains("bold") || name.contains("thin") || name.contains("extra") { score += 3; }
+                        if name.contains("bold") || name.contains("thin") || name.contains("extra") || name.contains("light") { score += 3; }
                         score
                     });
                     if let Some(best) = ttf_paths.into_iter().next() {
@@ -255,13 +319,7 @@ pub fn install_system_fonts(ctx: &egui::Context) {
                     }
                 }
             }
-            // Fallback known Linux TTF paths
-            for p in [
-                "/usr/share/fonts/MapleMono-CN/MapleMono-CN-Regular.ttf",
-                "/usr/share/fonts/MapleMono-CN-unhinted/MapleMono-CN-Regular.ttf",
-                "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttf",
-                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-            ] {
+            for p in fallbacks {
                 let pb = PathBuf::from(p);
                 if pb.exists() {
                     return Some(pb);
@@ -276,10 +334,31 @@ pub fn install_system_fonts(ctx: &egui::Context) {
                 let lower = p.to_string_lossy().to_ascii_lowercase();
                 lower.ends_with(".ttf") || lower.ends_with(".ttc")
             });
-        (sans, find_cjk_ttf())
+
+        let mut list = Vec::new();
+        let zh_fallbacks = [
+            "/usr/share/fonts/MapleMono-CN/MapleMono-CN-Regular.ttf",
+            "/usr/share/fonts/MapleMono-CN-unhinted/MapleMono-CN-Regular.ttf",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttf",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        ];
+        if let Some(p) = find_lang_ttf(":lang=zh", &zh_fallbacks) {
+            list.push(("sys_zh", p));
+        }
+        if let Some(p) = find_lang_ttf(":lang=ko", &[]) {
+            list.push(("sys_ko", p));
+        }
+        if let Some(p) = find_lang_ttf(":lang=ja", &[]) {
+            list.push(("sys_ja", p));
+        }
+        if let Some(p) = find_lang_ttf(":lang=th", &[]) {
+            list.push(("sys_th", p));
+        }
+        (sans, list)
     };
 
-    // 1. Load system Sans (if TTF/TTC) for clean Latin proportional UI
+    // 1. Load system Sans (if TTF/TTC) for clean Latin/Cyrillic/Greek proportional UI
+    let mut prop_insert_pos = 0usize;
     if let Some(p) = sans_font {
         if load_font("sys_sans", &p) {
             fonts
@@ -287,23 +366,33 @@ pub fn install_system_fonts(ctx: &egui::Context) {
                 .entry(FontFamily::Proportional)
                 .or_default()
                 .insert(0, "sys_sans".to_string());
+            prop_insert_pos = 1;
         }
     }
 
-    // 2. Load system TrueType CJK font for BOTH Proportional and Monospace fallback
-    if let Some(cjk_ttf) = cjk_font {
-        if load_font("sys_cjk_ttf", &cjk_ttf) {
-            let prop = fonts.families.entry(FontFamily::Proportional).or_default();
-            // Insert right after sys_sans (or at front) so CJK glyphs ALWAYS resolve before built-in Latin-only fonts
-            let insert_pos = usize::from(!prop.is_empty() && prop[0] == "sys_sans");
-            prop.insert(insert_pos, "sys_cjk_ttf".to_string());
+    // 2. Append multilingual TrueType fallback chain (ZH -> KO -> JA -> TC -> extra)
+    //    for BOTH Proportional and Monospace so CJK/Hangul/etc. always resolve before built-in Latin-only fonts.
+    let mut mono_insert_pos = 0usize;
+    for (key, path) in fallback_fonts {
+        if load_font(key, &path) {
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(prop_insert_pos, key.to_string());
+            prop_insert_pos += 1;
 
             fonts
                 .families
                 .entry(FontFamily::Monospace)
                 .or_default()
-                .insert(0, "sys_cjk_ttf".to_string());
+                .insert(mono_insert_pos, key.to_string());
+            mono_insert_pos += 1;
         }
+    }
+
+    if !loaded_summary.is_empty() {
+        log::info!("Loaded system fonts: {}", loaded_summary.join(", "));
     }
 
     ctx.set_fonts(fonts);

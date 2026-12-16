@@ -152,11 +152,17 @@ struct KrcLanguageEntry {
 
 /// Fetch synchronized lyrics asynchronously (**strictly verbatim/syllable-level first!**):
 /// 1. Resolve NetEase song ID (from MPRIS URL or public NetEase search -> unlocks AMLL TTML + YRC for local/Spotify too!)
-/// 2. **AMLL TTML DB** (`amll-dev/amll-ttml-db/main/ncm-lyrics/{id}.ttml`) — hand-crafted syllable TTML
-/// 3. **NetEase YRC** (local YesPlayMusic fast-path -> public `interface3.music.163.com` YRC + `tlyric`)
-/// 4. **Kugou Music KRC** (`lyrics.kugou.com` XOR+zlib verbatim syllable KRC + built-in bilingual translation!)
-/// 5. **NetEase LRC + `tlyric`** (cached from step 3)
-/// 6. **LRCLIB `/api/get` & `/api/search`** global fallback
+/// Fetch synced lyrics using a **dual-track parallel race** designed for both global and East Asian users:
+/// - **Track A (Global, low-latency)**: `LRCLIB` (`/api/get` exact match -> `/api/search` fuzzy fallback)
+/// - **Track B (Verbatim + Bilingual)**:
+///   1. **AMLL TTML DB** (`amll-dev/amll-ttml-db/main/ncm-lyrics/{id}.ttml`) — hand-crafted syllable TTML
+///   2. **NetEase YRC** (local YesPlayMusic fast-path -> public `interface3.music.163.com` YRC + `tlyric`)
+///   3. **Kugou Music KRC** (`https://lyrics.kugou.com` XOR+zlib verbatim syllable KRC + bilingual translation)
+///   4. **NetEase LRC + `tlyric`**
+///
+/// Overseas users never wait 8–12 s on blocked/slow mainland APIs: as soon as LRCLIB returns,
+/// Track B is given a short grace window (1.2 s for Latin titles, 2.4 s for CJK/NetEase tracks)
+/// to upgrade to syllable-level / bilingual lyrics before immediately returning LRCLIB.
 pub fn fetch_synced_lyrics(
     title: &str,
     artist: &str,
@@ -164,19 +170,125 @@ pub fn fetch_synced_lyrics(
     duration_sec: f64,
     mpris_url: &str,
 ) -> SyncedLyrics {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(4)))
-        .build()
-        .new_agent();
+    let clean_title = title.trim().to_string();
+    let clean_artist = artist.trim().to_string();
+    let clean_album = album.trim().to_string();
+    if clean_title.is_empty() {
+        return SyncedLyrics::default();
+    }
 
-    let clean_title = title.trim();
-    let clean_artist = artist.trim();
-
-    let mut ncm_id: Option<String> = mpris_url
+    let direct_ncm_id: Option<String> = mpris_url
         .rsplit("/trackid/")
         .next()
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
         .map(|s| s.to_string());
+
+    let has_east_asian = contains_east_asian(&clean_title) || contains_east_asian(&clean_artist);
+    let wait_for_verbatim = if direct_ncm_id.is_some() || has_east_asian {
+        Duration::from_millis(2400)
+    } else {
+        Duration::from_millis(1200)
+    };
+
+    enum FetchResult {
+        Global(Option<SyncedLyrics>),
+        Verbatim(Option<SyncedLyrics>),
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<FetchResult>();
+
+    // Track A: Global LRCLIB
+    {
+        let tx_g = tx.clone();
+        let t = clean_title.clone();
+        let a = clean_artist.clone();
+        let al = clean_album.clone();
+        std::thread::spawn(move || {
+            let res = fetch_lrclib_lyrics(&t, &a, &al, duration_sec);
+            let _ = tx_g.send(FetchResult::Global(res));
+        });
+    }
+
+    // Track B: East Asian Verbatim (AMLL TTML / NetEase YRC / Kugou KRC / NetEase LRC+tlyric)
+    {
+        let tx_v = tx;
+        let t = clean_title;
+        let a = clean_artist;
+        std::thread::spawn(move || {
+            let res = fetch_east_asian_lyrics(&t, &a, duration_sec, direct_ncm_id);
+            let _ = tx_v.send(FetchResult::Verbatim(res));
+        });
+    }
+
+    let mut global_res: Option<Option<SyncedLyrics>> = None;
+    let mut verbatim_res: Option<Option<SyncedLyrics>> = None;
+
+    // Wait for the first track to finish (hard cap 5s)
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(FetchResult::Verbatim(v)) => {
+            if let Some(ref lrc) = v {
+                if lrc.lines.iter().any(|l| !l.words.is_empty()) {
+                    return v.unwrap();
+                }
+            }
+            verbatim_res = Some(v);
+        }
+        Ok(FetchResult::Global(g)) => {
+            global_res = Some(g);
+        }
+        Err(_) => return SyncedLyrics::default(),
+    }
+
+    // Wait for the second track with an appropriate grace window
+    let second_timeout = if global_res.as_ref().is_some_and(|g| g.is_some()) {
+        wait_for_verbatim
+    } else {
+        Duration::from_secs(4)
+    };
+    if let Ok(second) = rx.recv_timeout(second_timeout) {
+        match second {
+            FetchResult::Global(g) => global_res = Some(g),
+            FetchResult::Verbatim(v) => verbatim_res = Some(v),
+        }
+    }
+
+    let g = global_res.flatten();
+    let v = verbatim_res.flatten();
+
+    match (v, g) {
+        (Some(vl), Some(gl)) => {
+            let v_verbatim = vl.lines.iter().any(|l| !l.words.is_empty());
+            let v_bilingual = vl.lines.iter().any(|l| l.translation.is_some());
+            if v_verbatim || (v_bilingual && has_east_asian) {
+                vl
+            } else {
+                gl
+            }
+        }
+        (Some(vl), None) => vl,
+        (None, Some(gl)) => gl,
+        (None, None) => SyncedLyrics::default(),
+    }
+}
+
+fn contains_east_asian(s: &str) -> bool {
+    s.chars().any(|c| {
+        ('\u{3040}'..='\u{30FF}').contains(&c)
+            || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+    })
+}
+
+fn fetch_east_asian_lyrics(
+    clean_title: &str,
+    clean_artist: &str,
+    duration_sec: f64,
+    mut ncm_id: Option<String>,
+) -> Option<SyncedLyrics> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(2600)))
+        .build()
+        .new_agent();
 
     // Resolve NetEase ID via public search for local files / Spotify / non-NetEase players
     if ncm_id.is_none() && !clean_title.is_empty() {
@@ -233,14 +345,14 @@ pub fn fetch_synced_lyrics(
                             inherit_translations(&mut ttml.lines, &fb.lines);
                         }
                     }
-                    return ttml;
+                    return Some(ttml);
                 }
             }
         }
 
         // Tier 2 (Verbatim): NetEase YRC word-by-word lyrics
         if let Some(yrc) = ncm_yrc {
-            return yrc;
+            return Some(yrc);
         }
     }
 
@@ -252,20 +364,26 @@ pub fn fetch_synced_lyrics(
                     inherit_translations(&mut krc.lines, &fb.lines);
                 }
             }
-            return krc;
+            return Some(krc);
         }
     }
 
     // Tier 4 (Line-level + Translation): NetEase LRC cached above
-    if let Some(fb) = lrc_fallback {
-        return fb;
-    }
+    lrc_fallback
+}
 
-    if clean_title.is_empty() {
-        return SyncedLyrics::default();
-    }
+fn fetch_lrclib_lyrics(
+    clean_title: &str,
+    clean_artist: &str,
+    album: &str,
+    duration_sec: f64,
+) -> Option<SyncedLyrics> {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(3500)))
+        .build()
+        .new_agent();
 
-    // 3. Public LRCLIB `/api/get` exact match
+    // 1. Public LRCLIB `/api/get` exact match
     let mut req = agent
         .get("https://lrclib.net/api/get")
         .header("User-Agent", "PrismatonVisualizer/0.1")
@@ -273,8 +391,8 @@ pub fn fetch_synced_lyrics(
     if !clean_artist.is_empty() {
         req = req.query("artist_name", clean_artist);
     }
-    if !album.trim().is_empty() {
-        req = req.query("album_name", album.trim());
+    if !album.is_empty() {
+        req = req.query("album_name", album);
     }
     if duration_sec > 1.0 {
         let dur_str = format!("{}", duration_sec.round() as u64);
@@ -287,14 +405,14 @@ pub fn fetch_synced_lyrics(
                 if let Some(raw) = parsed.synced_lyrics {
                     let lrc = parse_lrc(&raw);
                     if !lrc.lines.is_empty() {
-                        return lrc;
+                        return Some(lrc);
                     }
                 }
             }
         }
     }
 
-    // 4. Public LRCLIB `/api/search` fuzzy fallback
+    // 2. Public LRCLIB `/api/search` fuzzy fallback
     let search_q = if clean_artist.is_empty() {
         clean_title.to_string()
     } else {
@@ -331,13 +449,13 @@ pub fn fetch_synced_lyrics(
                     }
                 }
                 if let Some((_, lrc)) = best {
-                    return lrc;
+                    return Some(lrc);
                 }
             }
         }
     }
 
-    SyncedLyrics::default()
+    None
 }
 
 fn search_netease_song_id(
@@ -381,9 +499,13 @@ fn search_netease_song_id(
 }
 
 fn fetch_netease_lyric_payload(agent: &ureq::Agent, id: &str) -> Option<YpmLyricResp> {
-    // 1. Local YesPlayMusic fast-path (sub-5ms when running)
+    // 1. Local YesPlayMusic fast-path (strict 150ms timeout so closed port never stalls)
+    let local_agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_millis(150)))
+        .build()
+        .new_agent();
     let local_url = format!("http://127.0.0.1:27232/api/lyric?id={id}");
-    if let Ok(mut resp) = agent.get(&local_url).call() {
+    if let Ok(mut resp) = local_agent.get(&local_url).call() {
         if let Ok(body) = resp.body_mut().read_to_string() {
             if let Ok(parsed) = serde_json::from_str::<YpmLyricResp>(&body) {
                 return Some(parsed);
@@ -416,7 +538,7 @@ fn fetch_kugou_krc(
         format!("{artist} - {title}")
     };
     let mut req = agent
-        .get("http://lyrics.kugou.com/search")
+        .get("https://lyrics.kugou.com/search")
         .header("User-Agent", "Mozilla/5.0")
         .query("ver", "1")
         .query("man", "yes")
@@ -461,7 +583,7 @@ fn fetch_kugou_krc(
             continue;
         }
         let Ok(mut dl) = agent
-            .get("http://lyrics.kugou.com/download")
+            .get("https://lyrics.kugou.com/download")
             .header("User-Agent", "Mozilla/5.0")
             .query("ver", "1")
             .query("client", "pc")

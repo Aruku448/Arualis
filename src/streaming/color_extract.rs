@@ -118,8 +118,26 @@ struct ItunesItem {
     artwork_url_100: Option<String>,
 }
 
-/// Asynchronously look up high-res album artwork online via Apple iTunes Search API
-/// (free, zero API key, covers CN/JP/EN releases) for local tracks lacking embedded art.
+#[derive(serde::Deserialize)]
+struct DeezerSearchResp {
+    #[serde(default)]
+    data: Vec<DeezerTrackItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct DeezerTrackItem {
+    album: Option<DeezerAlbum>,
+}
+
+#[derive(serde::Deserialize)]
+struct DeezerAlbum {
+    cover_xl: Option<String>,
+    cover_big: Option<String>,
+}
+
+/// Asynchronously look up high-res album artwork online via global free APIs:
+/// 1. Apple iTunes Search API (global US storefront + script-aware JP/KR/CN regional storefront fallback)
+/// 2. Deezer Public API (`cover_xl` 1000×1000 — zero API key, fast worldwide, strong EU/NA/JP/KR catalog)
 pub fn fetch_online_cover(title: &str, artist: &str, album: &str) -> Result<CoverAtmosphere, String> {
     let query = [artist.trim(), title.trim(), album.trim()]
         .into_iter()
@@ -135,29 +153,67 @@ pub fn fetch_online_cover(title: &str, artist: &str, album: &str) -> Result<Cove
         .timeout_global(Some(Duration::from_secs(4)))
         .build()
         .new_agent();
-    let mut resp = agent
-        .get("https://itunes.apple.com/search")
-        .header("User-Agent", "PrismatonVisualizer/0.1")
-        .query("term", &query)
-        .query("entity", "song")
-        .query("limit", "3")
-        .call()
-        .map_err(|e| format!("itunes search: {e}"))?;
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("itunes body: {e}"))?;
-    let parsed: ItunesSearchResp =
-        serde_json::from_str(&body).map_err(|e| format!("itunes json: {e}"))?;
 
-    for item in parsed.results {
-        if let Some(url100) = item.artwork_url_100 {
-            let hi_res = url100.replace("100x100bb", "600x600bb");
-            if let Ok(atmo) = fetch_and_extract_cover(&hi_res) {
-                return Ok(atmo);
+    // Build ordered iTunes storefronts: always try US (global catalog), plus regional storefront
+    // when the title/artist contains Japanese, Korean, or Chinese script.
+    let mut storefronts: Vec<&'static str> = vec!["us"];
+    let combined = format!("{title} {artist} {album}");
+    if combined.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c)) {
+        storefronts.push("jp");
+    } else if combined.chars().any(|c| ('\u{AC00}'..='\u{D7AF}').contains(&c)) {
+        storefronts.push("kr");
+    } else if combined.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+        storefronts.push("cn");
+    }
+
+    for country in storefronts {
+        if let Ok(mut resp) = agent
+            .get("https://itunes.apple.com/search")
+            .header("User-Agent", "PrismatonVisualizer/0.1")
+            .query("term", &query)
+            .query("country", country)
+            .query("entity", "song")
+            .query("limit", "3")
+            .call()
+        {
+            if let Ok(body) = resp.body_mut().read_to_string() {
+                if let Ok(parsed) = serde_json::from_str::<ItunesSearchResp>(&body) {
+                    for item in parsed.results {
+                        if let Some(url100) = item.artwork_url_100 {
+                            let hi_res = url100.replace("100x100bb", "600x600bb");
+                            if let Ok(atmo) = fetch_and_extract_cover(&hi_res) {
+                                return Ok(atmo);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+
+    // Fallback: Deezer Public API (free, zero API key, fast globally, 1000×1000 cover_xl)
+    if let Ok(mut resp) = agent
+        .get("https://api.deezer.com/search")
+        .header("User-Agent", "PrismatonVisualizer/0.1")
+        .query("q", &query)
+        .query("limit", "3")
+        .call()
+    {
+        if let Ok(body) = resp.body_mut().read_to_string() {
+            if let Ok(parsed) = serde_json::from_str::<DeezerSearchResp>(&body) {
+                for item in parsed.data {
+                    if let Some(alb) = item.album {
+                        if let Some(url) = alb.cover_xl.or(alb.cover_big) {
+                            if let Ok(atmo) = fetch_and_extract_cover(&url) {
+                                return Ok(atmo);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Err("no online cover match".to_string())
 }
 

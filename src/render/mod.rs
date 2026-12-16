@@ -24,6 +24,8 @@ struct CompositeUniforms {
     glass_tuning: [f32; 4],
     /// Album color-infusion radial wave: `[origin_u, origin_v, radius_norm (0..1), strength (0..1)]`
     ripple: [f32; 4],
+    /// Platform HDR scRGB calibration: `[ui_white_scale, scene_hdr_gain, rim_hdr_gain, 0.0]`
+    hdr_calib: [f32; 4],
 }
 
 /// Optional GPU-frosted liquid-glass capsule/card region reported by the HUD each frame (in logical points).
@@ -88,6 +90,14 @@ pub struct Renderer {
     sdr_format: wgpu::TextureFormat,
     pub hdr_surface_supported: bool,
     current_hdr_active: bool,
+    #[cfg(target_os = "windows")]
+    win_hwnd: Option<isize>,
+    #[cfg(target_os = "windows")]
+    hdr_format_capable: bool,
+    #[cfg(target_os = "windows")]
+    win_sdr_white_scale: f32,
+    #[cfg(target_os = "windows")]
+    last_hdr_probe: std::time::Instant,
 
     mip_bgl: wgpu::BindGroupLayout,
     composite_bgl: wgpu::BindGroupLayout,
@@ -102,6 +112,9 @@ pub struct Renderer {
 impl Renderer {
     pub async fn new(window: Arc<Window>) -> Self {
         let size = window.inner_size();
+        #[cfg(target_os = "windows")]
+        let win_hwnd = win_hdr::extract_hwnd(&window);
+
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..Default::default()
@@ -140,7 +153,25 @@ impl Renderer {
             .copied()
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
-        let hdr_surface_supported = caps.formats.contains(&wgpu::TextureFormat::Rgba16Float);
+        let hdr_format_capable = caps.formats.contains(&wgpu::TextureFormat::Rgba16Float);
+        #[cfg(target_os = "windows")]
+        let win_hdr_info = win_hdr::query_monitor_hdr_info(win_hwnd);
+        #[cfg(target_os = "windows")]
+        let hdr_surface_supported = hdr_format_capable && win_hdr_info.hdr_enabled;
+        #[cfg(not(target_os = "windows"))]
+        let hdr_surface_supported = hdr_format_capable;
+
+        #[cfg(target_os = "windows")]
+        log::info!(
+            "Surface formats: {:?} (sdr={:?}, rgba16f_capable={}, win_hdr_enabled={}, sdr_white={:.2}x / {:.0} nits)",
+            caps.formats,
+            sdr_format,
+            hdr_format_capable,
+            win_hdr_info.hdr_enabled,
+            win_hdr_info.sdr_white_scale,
+            win_hdr_info.sdr_white_scale * 80.0,
+        );
+        #[cfg(not(target_os = "windows"))]
         log::info!(
             "Surface formats: {:?} (sdr={:?}, hdr_scrgb_supported={})",
             caps.formats,
@@ -525,6 +556,7 @@ impl Renderer {
                 bg_col2: [0.0; 4],
                 glass_tuning: [2.1, 0.92, 0.28, 0.09],
                 ripple: [0.5, 0.5, 1.0, 0.0],
+                hdr_calib: [1.0, 1.65, 1.4, 0.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -568,6 +600,14 @@ impl Renderer {
             sdr_format,
             hdr_surface_supported,
             current_hdr_active: false,
+            #[cfg(target_os = "windows")]
+            win_hwnd,
+            #[cfg(target_os = "windows")]
+            hdr_format_capable,
+            #[cfg(target_os = "windows")]
+            win_sdr_white_scale: win_hdr_info.sdr_white_scale,
+            #[cfg(target_os = "windows")]
+            last_hdr_probe: std::time::Instant::now(),
             mip_bgl,
             composite_bgl,
             linear_sampler,
@@ -629,6 +669,27 @@ impl Renderer {
                 self.config.height = new_size.height;
                 need_configure = true;
                 need_pyramid = true;
+            }
+        }
+
+        // Periodically refresh Windows HDR enable state & system SDR white-level slider
+        // (handles moving the window across monitors or toggling Windows HDR live).
+        #[cfg(target_os = "windows")]
+        if self.last_hdr_probe.elapsed() >= std::time::Duration::from_millis(1500) {
+            self.last_hdr_probe = std::time::Instant::now();
+            let info = win_hdr::query_monitor_hdr_info(self.win_hwnd);
+            let new_supported = self.hdr_format_capable && info.hdr_enabled;
+            if new_supported != self.hdr_surface_supported
+                || (info.sdr_white_scale - self.win_sdr_white_scale).abs() > 0.02
+            {
+                log::info!(
+                    "Windows HDR display update: enabled={} sdr_white={:.2}x ({:.0} nits)",
+                    info.hdr_enabled,
+                    info.sdr_white_scale,
+                    info.sdr_white_scale * 80.0,
+                );
+                self.hdr_surface_supported = new_supported;
+                self.win_sdr_white_scale = info.sdr_white_scale;
             }
         }
 
@@ -738,6 +799,15 @@ impl Renderer {
                 scene.config.glass_border_alpha,
             ],
             ripple: hud_glass.color_ripple,
+            #[cfg(target_os = "windows")]
+            hdr_calib: [
+                self.win_sdr_white_scale,
+                self.win_sdr_white_scale * 1.15,
+                self.win_sdr_white_scale * 1.10,
+                0.0,
+            ],
+            #[cfg(not(target_os = "windows"))]
+            hdr_calib: [1.0, 1.65, 1.4, 0.0],
         };
         self.queue
             .write_buffer(&self.composite_uniform, 0, bytemuck::bytes_of(&comp_u));
@@ -1037,5 +1107,155 @@ fn create_bloom_pyramid(
         down_bgs,
         up_bgs,
         composite_bg,
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_hdr {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+        QueryDisplayConfig,
+    };
+    use windows::Win32::Foundation::{HWND, WIN32_ERROR};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct WinMonitorHdrInfo {
+        pub hdr_enabled: bool,
+        /// Multiplier relative to Windows scRGB 80-nit reference white (`SDRWhiteLevel / 1000.0`).
+        /// E.g. 200 nits -> 2.5, 240 nits -> 3.0.
+        pub sdr_white_scale: f32,
+    }
+
+    impl Default for WinMonitorHdrInfo {
+        fn default() -> Self {
+            Self {
+                hdr_enabled: false,
+                sdr_white_scale: 2.5, // Safe 200-nit fallback
+            }
+        }
+    }
+
+    pub fn extract_hwnd(window: &Window) -> Option<isize> {
+        let handle = window.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    pub fn query_monitor_hdr_info(hwnd: Option<isize>) -> WinMonitorHdrInfo {
+        unsafe { query_monitor_hdr_info_inner(hwnd).unwrap_or_default() }
+    }
+
+    unsafe fn query_monitor_hdr_info_inner(hwnd: Option<isize>) -> Option<WinMonitorHdrInfo> {
+        let target_gdi_name = hwnd.and_then(|raw| {
+            let hmon = MonitorFromWindow(HWND(raw as *mut c_void), MONITOR_DEFAULTTONEAREST);
+            if hmon.is_invalid() {
+                return None;
+            }
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut _).as_bool() {
+                let len = mi
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(mi.szDevice.len());
+                Some(mi.szDevice[..len].to_vec())
+            } else {
+                None
+            }
+        });
+
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+            != WIN32_ERROR(0)
+            || path_count == 0
+        {
+            return None;
+        }
+
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        ) != WIN32_ERROR(0)
+        {
+            return None;
+        }
+        paths.truncate(path_count as usize);
+
+        let mut matched_path: Option<&DISPLAYCONFIG_PATH_INFO> = None;
+        if let Some(ref want_name) = target_gdi_name {
+            for p in &paths {
+                let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                src_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                src_name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+                src_name.header.adapterId = p.sourceInfo.adapterId;
+                src_name.header.id = p.sourceInfo.id;
+                if DisplayConfigGetDeviceInfo(&mut src_name.header) == 0 {
+                    let len = src_name
+                        .viewGdiDeviceName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(src_name.viewGdiDeviceName.len());
+                    if &src_name.viewGdiDeviceName[..len] == want_name.as_slice() {
+                        matched_path = Some(p);
+                        break;
+                    }
+                }
+            }
+        }
+        let path = matched_path.or_else(|| paths.first())?;
+
+        // 1. Check whether Windows Advanced Color (HDR) is actually enabled on this display
+        let mut adv_info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+        adv_info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        adv_info.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+        adv_info.header.adapterId = path.targetInfo.adapterId;
+        adv_info.header.id = path.targetInfo.id;
+        let hdr_enabled = if DisplayConfigGetDeviceInfo(&mut adv_info.header) == 0 {
+            // Bit 1 = advancedColorEnabled
+            (adv_info.Anonymous.value & 0x2) != 0
+        } else {
+            false
+        };
+
+        // 2. Query Windows "SDR content brightness" white level (1000 = 80 nits, 2500 = 200 nits)
+        let mut white_info = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+        white_info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        white_info.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+        white_info.header.adapterId = path.targetInfo.adapterId;
+        white_info.header.id = path.targetInfo.id;
+        let sdr_white_scale = if DisplayConfigGetDeviceInfo(&mut white_info.header) == 0
+            && white_info.SDRWhiteLevel >= 1000
+        {
+            (white_info.SDRWhiteLevel as f32 / 1000.0).clamp(1.0, 6.0)
+        } else {
+            2.5
+        };
+
+        Some(WinMonitorHdrInfo {
+            hdr_enabled,
+            sdr_white_scale,
+        })
     }
 }

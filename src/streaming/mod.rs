@@ -590,6 +590,27 @@ fn mpris_watcher_loop(
                 let album = tr.album.clone();
                 let dur = tr.length_sec;
                 let mpris_url = tr.mpris_url.clone();
+
+                // If the media player (e.g. browser / lightweight player) provided no cover art,
+                // fall back to online global cover lookup (iTunes + Deezer) so album atmosphere works!
+                if !art_changed && tr.art_url.is_empty() && tr.art_bytes.is_none() {
+                    let t_c = title.clone();
+                    let a_c = artist.clone();
+                    let al_c = album.clone();
+                    let snap_c = Arc::clone(&snapshot);
+                    let epoch_c = Arc::clone(&art_epoch);
+                    let my_epoch = art_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+                    thread::spawn(move || {
+                        if let Ok(atmo) = color_extract::fetch_online_cover(&t_c, &a_c, &al_c) {
+                            if epoch_c.load(Ordering::Relaxed) == my_epoch {
+                                let mut snap = snap_c.lock().unwrap_or_else(|e| e.into_inner());
+                                snap.atmosphere = atmo;
+                                snap.atmosphere_version += 1;
+                            }
+                        }
+                    });
+                }
+
                 let snap_l = Arc::clone(&snapshot);
                 thread::spawn(move || {
                     // Check self-learned streaming ONNX cache first (0 ms instant verbatim!)

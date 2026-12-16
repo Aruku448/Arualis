@@ -383,6 +383,9 @@ struct CompositeUniforms {
     glass_tuning: vec4<f32>,
     // Album color-infusion radial wave: [origin_u, origin_v, eased_progress (0..1), strength (0..1)]
     ripple: vec4<f32>,
+    // Platform HDR scRGB calibration: [ui_white_scale, scene_hdr_gain, rim_hdr_gain, reserved]
+    // Linux KWin: [1.0, 1.65, 1.4, 0.0]; Windows DX12 scRGB (1.0=80 nits): scaled by system SDR white level
+    hdr_calib: vec4<f32>,
 };
 @group(0) @binding(3) var<uniform> comp: CompositeUniforms;
 // Crisp offscreen Rgba8UnormSrgb egui HUD layer (hardware sRGB-decoded to linear light!)
@@ -621,11 +624,12 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     let ui = textureSample(ui_overlay_tex, comp_sampler, in.uv);
 
     if (output_mode > 0.5) {
-        // True Native HDR on Rgba16Float scRGB Linear (KWin Wayland):
+        // True Native HDR on Rgba16Float scRGB Linear (KWin Wayland & Windows DX12 scRGB):
         let grounded = max(base_hdr - vec3<f32>(0.0015), vec3<f32>(0.0));
         let mapped_2020 = agx_hdr_rec2020(grounded, 4.5, 0.85, 1.24, agx_sat) * vig * glass_shadow;
-        let scrgb_hdr = gamut_map_2020_to_scrgb_hdr(mapped_2020) * 1.65 + glass_rim_add * 1.4;
-        let ui_hdr = ui.rgb * max(comp.bg_col2.w, 0.5);
+        let scrgb_hdr = gamut_map_2020_to_scrgb_hdr(mapped_2020) * comp.hdr_calib.y
+            + glass_rim_add * comp.hdr_calib.z;
+        let ui_hdr = ui.rgb * max(comp.bg_col2.w, 0.5) * comp.hdr_calib.x;
         let final_hdr = ui_hdr + scrgb_hdr * (1.0 - ui.a);
         return vec4<f32>(final_hdr, 1.0);
     }
