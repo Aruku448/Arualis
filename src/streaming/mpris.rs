@@ -1,11 +1,8 @@
-use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
-
-/// Snapshot of the currently active Linux MPRIS2 media player
-/// (YesPlayMusic, Spotify, Firefox/Chrome, SPlayer, LX Music, QQ Music, etc.).
+/// Snapshot of the currently active system media player
+/// (Linux MPRIS2 D-Bus or Windows SMTC: Spotify, NetEase, QQ Music, Chrome/Edge, etc.).
 #[derive(Debug, Clone)]
 pub struct MprisTrackInfo {
     pub bus_name: String,
@@ -16,6 +13,8 @@ pub struct MprisTrackInfo {
     pub artist: String,
     pub album: String,
     pub art_url: String,
+    /// Optional in-memory cover image bytes (used by Windows SMTC thumbnails).
+    pub art_bytes: Option<Arc<Vec<u8>>>,
     pub mpris_url: String,
     pub length_sec: f64,
     pub position_sec: f64,
@@ -43,15 +42,16 @@ impl MprisTrackInfo {
     }
 }
 
-/// Commands sent from the UI Dock back to the active MPRIS2 player.
+/// Commands sent from the UI Dock back to the active system media player.
 #[derive(Debug, Clone)]
 pub enum MprisCommand {
     PlayPause,
     Next,
     Previous,
-    /// Focus / raise the active media player window via `org.mpris.MediaPlayer2.Raise`.
+    /// Focus / raise the active media player window (Linux MPRIS2 `Raise`).
     Raise,
     /// Seek to an absolute timestamp (microseconds), with relative `Seek(offset_us)` fallback.
+    #[allow(dead_code)]
     SeekTo {
         track_id: String,
         position_us: i64,
@@ -59,165 +59,535 @@ pub enum MprisCommand {
     },
 }
 
-/// Poll the user's session D-Bus for active `org.mpris.MediaPlayer2.*` players,
-/// prioritizing any player currently in `Playing` state.
-pub fn poll_active_mpris(conn: &Connection) -> Option<MprisTrackInfo> {
-    let dbus = Proxy::new(
-        conn,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-    )
-    .ok()?;
-
-    let names: Vec<String> = dbus.call("ListNames", &()).ok()?;
-    let players: Vec<String> = names
-        .into_iter()
-        .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
-        .collect();
-
-    let mut fallback: Option<MprisTrackInfo> = None;
-
-    for bus_name in players {
-        if let Some(info) = read_player_info(conn, &bus_name) {
-            if info.is_playing {
-                return Some(info);
-            }
-            if fallback.is_none() {
-                fallback = Some(info);
-            }
-        }
-    }
-    fallback
+/// Cross-platform system media session backend (Linux MPRIS2 / Windows SMTC).
+pub struct MediaSessionBackend {
+    #[cfg(target_os = "linux")]
+    inner: linux_mpris::LinuxMprisBackend,
+    #[cfg(target_os = "windows")]
+    inner: windows_smtc::WindowsSmtcBackend,
 }
 
-pub fn send_mpris_command(conn: &Connection, bus_name: &str, cmd: MprisCommand) {
-    match cmd {
-        MprisCommand::Raise => {
-            if let Ok(proxy) = Proxy::new(
-                conn,
-                bus_name,
-                "/org/mpris/MediaPlayer2",
-                "org.mpris.MediaPlayer2",
-            ) {
-                let _: Result<(), _> = proxy.call("Raise", &());
-            }
+impl MediaSessionBackend {
+    pub fn connect() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            linux_mpris::LinuxMprisBackend::connect().map(|inner| Self { inner })
         }
-        MprisCommand::SeekTo {
-            track_id,
-            position_us,
-            offset_us,
-        } => {
-            if let Ok(proxy) = Proxy::new(
-                conn,
-                bus_name,
-                "/org/mpris/MediaPlayer2",
-                "org.mpris.MediaPlayer2.Player",
-            ) {
-                let set_ok = if let Ok(path) = ObjectPath::try_from(track_id.as_str()) {
-                    proxy.call::<_, _, ()>("SetPosition", &(path, position_us)).is_ok()
-                } else {
-                    false
-                };
-                if !set_ok {
-                    let _: Result<(), _> = proxy.call("Seek", &(offset_us,));
+        #[cfg(target_os = "windows")]
+        {
+            windows_smtc::WindowsSmtcBackend::connect().map(|inner| Self { inner })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    }
+
+    pub fn poll_active(&mut self) -> Option<MprisTrackInfo> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.inner.poll_active()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    }
+
+    pub fn send_command(&self, bus_name: &str, cmd: MprisCommand) {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.inner.send_command(bus_name, cmd);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (bus_name, cmd);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_mpris {
+    use super::*;
+    use std::collections::HashMap;
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
+
+    pub struct LinuxMprisBackend {
+        conn: Connection,
+    }
+
+    impl LinuxMprisBackend {
+        pub fn connect() -> Option<Self> {
+            match Connection::session() {
+                Ok(conn) => Some(Self { conn }),
+                Err(e) => {
+                    log::warn!("D-Bus session unavailable ({e}); MPRIS streaming metadata disabled.");
+                    None
                 }
             }
         }
-        MprisCommand::PlayPause | MprisCommand::Next | MprisCommand::Previous => {
-            if let Ok(proxy) = Proxy::new(
-                conn,
-                bus_name,
-                "/org/mpris/MediaPlayer2",
-                "org.mpris.MediaPlayer2.Player",
-            ) {
-                let method = match cmd {
-                    MprisCommand::PlayPause => "PlayPause",
-                    MprisCommand::Next => "Next",
-                    MprisCommand::Previous => "Previous",
-                    MprisCommand::Raise | MprisCommand::SeekTo { .. } => unreachable!(),
-                };
-                let _: Result<(), _> = proxy.call(method, &());
+
+        pub fn poll_active(&mut self) -> Option<MprisTrackInfo> {
+            poll_active_mpris(&self.conn)
+        }
+
+        pub fn send_command(&self, bus_name: &str, cmd: MprisCommand) {
+            send_mpris_command(&self.conn, bus_name, cmd);
+        }
+    }
+
+    /// Poll the user's session D-Bus for active `org.mpris.MediaPlayer2.*` players,
+    /// prioritizing any player currently in `Playing` state.
+    fn poll_active_mpris(conn: &Connection) -> Option<MprisTrackInfo> {
+        let dbus = Proxy::new(
+            conn,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .ok()?;
+
+        let names: Vec<String> = dbus.call("ListNames", &()).ok()?;
+        let players: Vec<String> = names
+            .into_iter()
+            .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+            .collect();
+
+        let mut fallback: Option<MprisTrackInfo> = None;
+
+        for bus_name in players {
+            if let Some(info) = read_player_info(conn, &bus_name) {
+                if info.is_playing {
+                    return Some(info);
+                }
+                if fallback.is_none() {
+                    fallback = Some(info);
+                }
+            }
+        }
+        fallback
+    }
+
+    fn send_mpris_command(conn: &Connection, bus_name: &str, cmd: MprisCommand) {
+        match cmd {
+            MprisCommand::Raise => {
+                if let Ok(proxy) = Proxy::new(
+                    conn,
+                    bus_name,
+                    "/org/mpris/MediaPlayer2",
+                    "org.mpris.MediaPlayer2",
+                ) {
+                    let _: Result<(), _> = proxy.call("Raise", &());
+                }
+            }
+            MprisCommand::SeekTo {
+                track_id,
+                position_us,
+                offset_us,
+            } => {
+                if let Ok(proxy) = Proxy::new(
+                    conn,
+                    bus_name,
+                    "/org/mpris/MediaPlayer2",
+                    "org.mpris.MediaPlayer2.Player",
+                ) {
+                    let set_ok = if let Ok(path) = ObjectPath::try_from(track_id.as_str()) {
+                        proxy
+                            .call::<_, _, ()>("SetPosition", &(path, position_us))
+                            .is_ok()
+                    } else {
+                        false
+                    };
+                    if !set_ok {
+                        let _: Result<(), _> = proxy.call("Seek", &(offset_us,));
+                    }
+                }
+            }
+            MprisCommand::PlayPause | MprisCommand::Next | MprisCommand::Previous => {
+                if let Ok(proxy) = Proxy::new(
+                    conn,
+                    bus_name,
+                    "/org/mpris/MediaPlayer2",
+                    "org.mpris.MediaPlayer2.Player",
+                ) {
+                    let method = match cmd {
+                        MprisCommand::PlayPause => "PlayPause",
+                        MprisCommand::Next => "Next",
+                        MprisCommand::Previous => "Previous",
+                        MprisCommand::Raise | MprisCommand::SeekTo { .. } => unreachable!(),
+                    };
+                    let _: Result<(), _> = proxy.call(method, &());
+                }
             }
         }
     }
-}
 
-fn read_player_info(conn: &Connection, bus_name: &str) -> Option<MprisTrackInfo> {
-    let proxy = Proxy::new(
-        conn,
-        bus_name,
-        "/org/mpris/MediaPlayer2",
-        "org.mpris.MediaPlayer2.Player",
-    )
-    .ok()?;
+    fn read_player_info(conn: &Connection, bus_name: &str) -> Option<MprisTrackInfo> {
+        let proxy = Proxy::new(
+            conn,
+            bus_name,
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        )
+        .ok()?;
 
-    let status: String = proxy.get_property("PlaybackStatus").unwrap_or_default();
-    let is_playing = status == "Playing";
+        let status: String = proxy.get_property("PlaybackStatus").unwrap_or_default();
+        let is_playing = status == "Playing";
 
-    let position_us: i64 = proxy.get_property("Position").unwrap_or(0);
-    let metadata: HashMap<String, OwnedValue> = proxy.get_property("Metadata").ok()?;
+        let position_us: i64 = proxy.get_property("Position").unwrap_or(0);
+        let metadata: HashMap<String, OwnedValue> = proxy.get_property("Metadata").ok()?;
 
-    let track_id = get_track_id(&metadata).unwrap_or_default();
-    let title = get_string(&metadata, "xesam:title").unwrap_or_default();
-    let artist = get_string_array(&metadata, "xesam:artist")
-        .map(|v| v.join(", "))
-        .or_else(|| get_string(&metadata, "xesam:artist"))
-        .unwrap_or_default();
-    let album = get_string(&metadata, "xesam:album").unwrap_or_default();
-    let art_url = get_string(&metadata, "mpris:artUrl").unwrap_or_default();
-    let mpris_url = get_string(&metadata, "xesam:url").unwrap_or_default();
-    let length_us = get_i64(&metadata, "mpris:length").unwrap_or(0);
+        let track_id = get_track_id(&metadata).unwrap_or_default();
+        let title = get_string(&metadata, "xesam:title").unwrap_or_default();
+        let artist = get_string_array(&metadata, "xesam:artist")
+            .map(|v| v.join(", "))
+            .or_else(|| get_string(&metadata, "xesam:artist"))
+            .unwrap_or_default();
+        let album = get_string(&metadata, "xesam:album").unwrap_or_default();
+        let art_url = get_string(&metadata, "mpris:artUrl").unwrap_or_default();
+        let mpris_url = get_string(&metadata, "xesam:url").unwrap_or_default();
+        let length_us = get_i64(&metadata, "mpris:length").unwrap_or(0);
 
-    let player_name = bus_name
-        .trim_start_matches("org.mpris.MediaPlayer2.")
-        .split('.')
-        .next()
-        .unwrap_or("Player")
-        .to_string();
+        let player_name = bus_name
+            .trim_start_matches("org.mpris.MediaPlayer2.")
+            .split('.')
+            .next()
+            .unwrap_or("Player")
+            .to_string();
 
-    Some(MprisTrackInfo {
-        bus_name: bus_name.to_string(),
-        player_name,
-        track_id,
-        is_playing,
-        title,
-        artist,
-        album,
-        art_url,
-        mpris_url,
-        length_sec: (length_us.max(0) as f64) / 1_000_000.0,
-        position_sec: (position_us.max(0) as f64) / 1_000_000.0,
-        playback_rate: 1.0,
-        captured_at: Instant::now(),
-    })
-}
-
-fn get_track_id(map: &HashMap<String, OwnedValue>) -> Option<String> {
-    let val = map.get("mpris:trackid")?;
-    if let Ok(p) = OwnedObjectPath::try_from(val.try_clone().ok()?) {
-        return Some(p.to_string());
+        Some(MprisTrackInfo {
+            bus_name: bus_name.to_string(),
+            player_name,
+            track_id,
+            is_playing,
+            title,
+            artist,
+            album,
+            art_url,
+            art_bytes: None,
+            mpris_url,
+            length_sec: (length_us.max(0) as f64) / 1_000_000.0,
+            position_sec: (position_us.max(0) as f64) / 1_000_000.0,
+            playback_rate: 1.0,
+            captured_at: Instant::now(),
+        })
     }
-    String::try_from(val.try_clone().ok()?).ok()
-}
 
-fn get_string(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
-    let val = map.get(key)?;
-    String::try_from(val.try_clone().ok()?).ok()
-}
-
-fn get_string_array(map: &HashMap<String, OwnedValue>, key: &str) -> Option<Vec<String>> {
-    let val = map.get(key)?;
-    Vec::<String>::try_from(val.try_clone().ok()?).ok()
-}
-
-fn get_i64(map: &HashMap<String, OwnedValue>, key: &str) -> Option<i64> {
-    let val = map.get(key)?;
-    if let Ok(v) = i64::try_from(val.try_clone().ok()?) {
-        return Some(v);
+    fn get_track_id(map: &HashMap<String, OwnedValue>) -> Option<String> {
+        let val = map.get("mpris:trackid")?;
+        if let Ok(p) = OwnedObjectPath::try_from(val.try_clone().ok()?) {
+            return Some(p.to_string());
+        }
+        String::try_from(val.try_clone().ok()?).ok()
     }
-    if let Ok(v) = u64::try_from(val.try_clone().ok()?) {
-        return Some(v as i64);
+
+    fn get_string(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+        let val = map.get(key)?;
+        String::try_from(val.try_clone().ok()?).ok()
     }
-    None
+
+    fn get_string_array(map: &HashMap<String, OwnedValue>, key: &str) -> Option<Vec<String>> {
+        let val = map.get(key)?;
+        Vec::<String>::try_from(val.try_clone().ok()?).ok()
+    }
+
+    fn get_i64(map: &HashMap<String, OwnedValue>, key: &str) -> Option<i64> {
+        let val = map.get(key)?;
+        if let Ok(v) = i64::try_from(val.try_clone().ok()?) {
+            return Some(v);
+        }
+        if let Ok(v) = u64::try_from(val.try_clone().ok()?) {
+            return Some(v as i64);
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_smtc {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSession,
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    };
+    use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+    /// Seconds between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+    const FILETIME_UNIX_DIFF_SECS: i64 = 11_644_473_600;
+
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    pub struct WindowsSmtcBackend {
+        _com: ComGuard,
+        manager: GlobalSystemMediaTransportControlsSessionManager,
+        last_thumb_key: String,
+        cached_art_url: String,
+        cached_art_bytes: Option<Arc<Vec<u8>>>,
+    }
+
+    impl WindowsSmtcBackend {
+        pub fn connect() -> Option<Self> {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr.is_err() {
+                log::warn!("COM init failed ({hr:?}); Windows SMTC disabled.");
+                return None;
+            }
+            let com = ComGuard;
+            let req = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
+                Ok(op) => op,
+                Err(e) => {
+                    log::warn!("Windows SMTC RequestAsync failed ({e}); metadata disabled.");
+                    return None;
+                }
+            };
+            let manager = match req.get() {
+                Ok(m) => m,
+                Err(e) => {
+                    log::warn!("Windows SMTC SessionManager unavailable ({e}); metadata disabled.");
+                    return None;
+                }
+            };
+            log::info!("Windows SMTC SessionManager connected.");
+            Some(Self {
+                _com: com,
+                manager,
+                last_thumb_key: String::new(),
+                cached_art_url: String::new(),
+                cached_art_bytes: None,
+            })
+        }
+
+        pub fn poll_active(&mut self) -> Option<MprisTrackInfo> {
+            let session = self.select_best_session()?;
+            let bus_name = session
+                .SourceAppUserModelId()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let player_name = friendly_app_name(&bus_name);
+
+            let is_playing = session
+                .GetPlaybackInfo()
+                .and_then(|pi| pi.PlaybackStatus())
+                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                .unwrap_or(false);
+
+            let props = session
+                .TryGetMediaPropertiesAsync()
+                .ok()
+                .and_then(|op| op.get().ok())?;
+
+            let title = props
+                .Title()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let artist = props
+                .Artist()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let album = props
+                .AlbumTitle()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+
+            let (length_sec, position_sec) = read_timeline(&session, is_playing);
+
+            // Only read the thumbnail stream when the active track changes (avoids 150ms IO churn)
+            let thumb_key = format!("{bus_name}|{title}|{artist}|{album}");
+            if thumb_key != self.last_thumb_key {
+                self.last_thumb_key = thumb_key;
+                if let Ok(thumb_ref) = props.Thumbnail() {
+                    if let Some(bytes) = read_thumbnail_bytes(&thumb_ref) {
+                        let hash = fnv1a_bytes(&bytes);
+                        self.cached_art_url = format!("smtc://{hash:016x}");
+                        self.cached_art_bytes = Some(Arc::new(bytes));
+                    } else {
+                        self.cached_art_url.clear();
+                        self.cached_art_bytes = None;
+                    }
+                } else {
+                    self.cached_art_url.clear();
+                    self.cached_art_bytes = None;
+                }
+            }
+
+            Some(MprisTrackInfo {
+                bus_name,
+                player_name,
+                track_id: String::new(),
+                is_playing,
+                title,
+                artist,
+                album,
+                art_url: self.cached_art_url.clone(),
+                art_bytes: self.cached_art_bytes.clone(),
+                mpris_url: String::new(),
+                length_sec,
+                position_sec,
+                playback_rate: 1.0,
+                captured_at: Instant::now(),
+            })
+        }
+
+        pub fn send_command(&self, bus_name: &str, cmd: MprisCommand) {
+            let Some(session) = self.find_session_by_id(bus_name) else {
+                return;
+            };
+            match cmd {
+                MprisCommand::PlayPause => {
+                    if let Ok(op) = session.TryTogglePlayPauseAsync() {
+                        let _ = op.get();
+                    }
+                }
+                MprisCommand::Next => {
+                    if let Ok(op) = session.TrySkipNextAsync() {
+                        let _ = op.get();
+                    }
+                }
+                MprisCommand::Previous => {
+                    if let Ok(op) = session.TrySkipPreviousAsync() {
+                        let _ = op.get();
+                    }
+                }
+                MprisCommand::SeekTo { position_us, .. } => {
+                    // WinRT SMTC playback position uses 100-nanosecond ticks
+                    let pos_100ns = position_us.max(0).saturating_mul(10);
+                    if let Ok(op) = session.TryChangePlaybackPositionAsync(pos_100ns) {
+                        let _ = op.get();
+                    }
+                }
+                MprisCommand::Raise => {}
+            }
+        }
+
+        fn select_best_session(&self) -> Option<GlobalSystemMediaTransportControlsSession> {
+            let mut fallback: Option<GlobalSystemMediaTransportControlsSession> = None;
+            if let Ok(sessions) = self.manager.GetSessions() {
+                if let Ok(size) = sessions.Size() {
+                    for i in 0..size {
+                        if let Ok(s) = sessions.GetAt(i) {
+                            let playing = s
+                                .GetPlaybackInfo()
+                                .and_then(|pi| pi.PlaybackStatus())
+                                .map(|st| {
+                                    st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+                                })
+                                .unwrap_or(false);
+                            if playing {
+                                return Some(s);
+                            }
+                            if fallback.is_none() {
+                                fallback = Some(s);
+                            }
+                        }
+                    }
+                }
+            }
+            self.manager.GetCurrentSession().ok().or(fallback)
+        }
+
+        fn find_session_by_id(
+            &self,
+            bus_name: &str,
+        ) -> Option<GlobalSystemMediaTransportControlsSession> {
+            if let Ok(sessions) = self.manager.GetSessions() {
+                if let Ok(size) = sessions.Size() {
+                    for i in 0..size {
+                        if let Ok(s) = sessions.GetAt(i) {
+                            if let Ok(id) = s.SourceAppUserModelId() {
+                                if id.to_string_lossy() == bus_name {
+                                    return Some(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.manager.GetCurrentSession().ok()
+        }
+    }
+
+    fn read_timeline(
+        session: &GlobalSystemMediaTransportControlsSession,
+        is_playing: bool,
+    ) -> (f64, f64) {
+        let Ok(tl) = session.GetTimelineProperties() else {
+            return (0.0, 0.0);
+        };
+        let end_100ns = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
+        let pos_100ns = tl.Position().map(|t| t.Duration).unwrap_or(0);
+        let length_sec = (end_100ns.max(0) as f64) / 10_000_000.0;
+        let mut pos_sec = (pos_100ns.max(0) as f64) / 10_000_000.0;
+
+        // Many Windows players only update SMTC Timeline on track change/seek;
+        // extrapolate from LastUpdatedTime when playing so lyrics stay tightly locked.
+        if is_playing {
+            if let Ok(last_upd) = tl.LastUpdatedTime() {
+                let upd_100ns = last_upd.UniversalTime;
+                if upd_100ns > 0 {
+                    if let Ok(since_unix) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                        let now_100ns = (since_unix.as_secs() as i64 + FILETIME_UNIX_DIFF_SECS)
+                            .saturating_mul(10_000_000)
+                            + (since_unix.subsec_nanos() as i64 / 100);
+                        let delta_sec = (now_100ns - upd_100ns) as f64 / 10_000_000.0;
+                        if (0.0..=3600.0).contains(&delta_sec) {
+                            pos_sec += delta_sec;
+                        }
+                    }
+                }
+            }
+        }
+        if length_sec > 0.0 {
+            pos_sec = pos_sec.clamp(0.0, length_sec);
+        }
+        (length_sec, pos_sec)
+    }
+
+    fn read_thumbnail_bytes(thumb_ref: &IRandomAccessStreamReference) -> Option<Vec<u8>> {
+        let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
+        let size = stream.Size().ok()?;
+        if size == 0 || size > 16 * 1024 * 1024 {
+            return None;
+        }
+        let size_u32 = size as u32;
+        let reader = DataReader::CreateDataReader(&stream).ok()?;
+        let loaded = reader.LoadAsync(size_u32).ok()?.get().ok()?;
+        if loaded == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; loaded as usize];
+        reader.ReadBytes(&mut buf).ok()?;
+        Some(buf)
+    }
+
+    fn friendly_app_name(aumid: &str) -> String {
+        let tail = aumid.rsplit(['\\', '/', '!']).next().unwrap_or(aumid);
+        let stripped = tail
+            .strip_suffix(".exe")
+            .or_else(|| tail.strip_suffix(".EXE"))
+            .unwrap_or(tail);
+        if stripped.is_empty() {
+            "Player".to_string()
+        } else {
+            stripped.to_string()
+        }
+    }
+
+    fn fnv1a_bytes(data: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in data {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
 }

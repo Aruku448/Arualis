@@ -1,6 +1,13 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod audio;
 mod config;
 mod dsp;
+#[cfg(not(target_os = "windows"))]
+mod export;
 mod render;
 mod streaming;
 mod ui;
@@ -449,6 +456,11 @@ impl ApplicationHandler for App {
 
 fn main() {
     env_logger::init();
+    #[cfg(not(target_os = "windows"))]
+    if let Some(export_args) = export::ExportArgs::parse_from_env() {
+        export::run_export(export_args);
+        return;
+    }
     let event_loop = EventLoop::new().expect("Failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new();

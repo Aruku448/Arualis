@@ -24,15 +24,30 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> Option<PathBuf> {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            if !xdg.trim().is_empty() {
-                return Some(PathBuf::from(xdg).join("arualis/config.json"));
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                if !appdata.trim().is_empty() {
+                    return Some(PathBuf::from(appdata).join("arualis").join("config.json"));
+                }
             }
+            return std::env::var("USERPROFILE")
+                .ok()
+                .filter(|h| !h.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".config").join("arualis").join("config.json"));
         }
-        std::env::var("HOME")
-            .ok()
-            .filter(|h| !h.trim().is_empty())
-            .map(|h| PathBuf::from(h).join(".config/arualis/config.json"))
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+                if !xdg.trim().is_empty() {
+                    return Some(PathBuf::from(xdg).join("arualis/config.json"));
+                }
+            }
+            std::env::var("HOME")
+                .ok()
+                .filter(|h| !h.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".config/arualis/config.json"))
+        }
     }
 
     /// Load saved user settings, falling back cleanly to defaults if missing or invalid.
@@ -66,6 +81,9 @@ impl AppConfig {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, &json).is_ok() {
+                // `std::fs::rename` replaces an existing destination atomically on both
+                // Unix and Windows (MoveFileExW with MOVEFILE_REPLACE_EXISTING), so the
+                // old remove-then-rename fallback is unnecessary and would break atomicity.
                 let _ = std::fs::rename(&tmp, &path);
             }
         }

@@ -403,15 +403,15 @@ fn mpris_watcher_loop(
     pending_cmd: Arc<Mutex<Option<MprisCommand>>>,
     #[cfg(feature = "onnx-align")] stream_recorder: Arc<Mutex<onnx_align::StreamAudioRecorder>>,
 ) {
-    let Ok(conn) = zbus::blocking::Connection::session() else {
-        log::warn!("D-Bus session unavailable; MPRIS streaming metadata disabled.");
+    let Some(mut backend) = mpris::MediaSessionBackend::connect() else {
+        log::warn!("System media session unavailable; streaming metadata disabled.");
         return;
     };
 
     let mut last_track_key = String::new();
     let mut last_art_url = String::new();
     let art_epoch = Arc::new(AtomicU64::new(0));
-    // Monotonic Phase-Locked Loop (PLL) MPRIS clock:
+    // Monotonic Phase-Locked Loop (PLL) media clock:
     // - Polls every 150ms for low tick latency
     // - Never advances during 0.0s startup buffering
     // - Converges via playback_rate ∈ [0.78, 1.22] -> zero flashback AND zero permanent lead!
@@ -421,12 +421,12 @@ fn mpris_watcher_loop(
     let mut smooth_captured_at = std::time::Instant::now();
 
     loop {
-        let mut info = mpris::poll_active_mpris(&conn);
+        let mut info = backend.poll_active();
 
-        // Execute any queued transport command (PlayPause / Next / Previous)
+        // Execute any queued transport command (PlayPause / Next / Previous / SeekTo)
         if let Some(cmd) = pending_cmd.lock().unwrap_or_else(|e| e.into_inner()).take() {
             if let Some(ref tr) = info {
-                mpris::send_mpris_command(&conn, &tr.bus_name, cmd);
+                backend.send_command(&tr.bus_name, cmd);
             }
         }
 
@@ -453,8 +453,15 @@ fn mpris_watcher_loop(
                     smooth_rate = 0.0;
                     smooth_captured_at = now;
                 } else if ticked {
-                    // Fresh MPRIS tick just arrived (average poll latency ~0.075s)
-                    let est_true = raw_pos + 0.075;
+                    // Fresh tick just arrived. Linux MPRIS Position may lag by roughly half
+                    // a poll interval, hence the historical 75 ms compensation. Windows SMTC
+                    // `read_timeline` already extrapolates LastUpdatedTime to "now", so adding
+                    // it again would make lyrics run ~75 ms early.
+                    #[cfg(target_os = "windows")]
+                    let tick_compensation = 0.0_f64;
+                    #[cfg(not(target_os = "windows"))]
+                    let tick_compensation = 0.075_f64;
+                    let est_true = raw_pos + tick_compensation;
                     let err = est_true - predicted;
                     if err.abs() >= 1.50 {
                         // Genuine user seek -> snap immediately
@@ -505,11 +512,17 @@ fn mpris_watcher_loop(
             if art_changed {
                 last_art_url = tr.art_url.clone();
                 let art_url = tr.art_url.clone();
+                let art_bytes = tr.art_bytes.clone();
                 let snap_c = Arc::clone(&snapshot);
                 let epoch_c = Arc::clone(&art_epoch);
                 let my_epoch = art_epoch.fetch_add(1, Ordering::Relaxed) + 1;
                 thread::spawn(move || {
-                    if let Ok(atmo) = color_extract::fetch_and_extract_cover(&art_url) {
+                    let extracted = if let Some(ref bytes) = art_bytes {
+                        color_extract::extract_atmosphere_from_bytes(bytes)
+                    } else {
+                        color_extract::fetch_and_extract_cover(&art_url)
+                    };
+                    if let Ok(atmo) = extracted {
                         // Drop stale cover response if user already skipped to a newer album!
                         if epoch_c.load(Ordering::Relaxed) == my_epoch {
                             let mut snap = snap_c.lock().unwrap_or_else(|e| e.into_inner());

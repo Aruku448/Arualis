@@ -7,7 +7,11 @@ use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use ort::ep::{CPU, CUDA, DirectML, ROCm};
+#[cfg(target_os = "linux")]
+use ort::ep::ROCm;
+#[cfg(target_os = "windows")]
+use ort::ep::DirectML;
+use ort::ep::{CPU, CUDA};
 use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
@@ -128,7 +132,9 @@ struct OnnxModelState {
 static MODEL_CACHE: OnceLock<Mutex<Option<OnnxModelState>>> = OnceLock::new();
 static ORT_ENV: OnceLock<Option<Environment>> = OnceLock::new();
 
-/// Default model directory: `~/.local/share/arualis/models/sensevoice-small-int8`
+/// Default model directory:
+/// - Linux: `~/.local/share/arualis/models/sensevoice-small-int8`
+/// - Windows: `%LOCALAPPDATA%\arualis\models\sensevoice-small-int8` (or `<exe_dir>\models\sensevoice-small-int8`)
 pub fn default_model_dir() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("ARUALIS_ONNX_MODEL_DIR") {
         let p = PathBuf::from(env_dir);
@@ -136,17 +142,57 @@ pub fn default_model_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let home = std::env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".local/share/arualis/models/sensevoice-small-int8"))
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let portable = dir.join("models").join("sensevoice-small-int8");
+                if portable.is_dir() {
+                    return Some(portable);
+                }
+            }
+        }
+        let local = std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("APPDATA").ok().filter(|s| !s.trim().is_empty()))?;
+        return Some(
+            PathBuf::from(local)
+                .join("arualis")
+                .join("models")
+                .join("sensevoice-small-int8"),
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").ok()?;
+        Some(PathBuf::from(home).join(".local/share/arualis/models/sensevoice-small-int8"))
+    }
 }
 
 fn cache_path_for(cache_key: &str) -> Option<PathBuf> {
-    let base = std::env::var("XDG_CACHE_HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("arualis/aligned").join(format!("{cache_key}.json")))
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("APPDATA").ok().filter(|s| !s.trim().is_empty()))
+            .map(PathBuf::from)?;
+        return Some(
+            base.join("arualis")
+                .join("aligned")
+                .join(format!("{cache_key}.json")),
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let base = std::env::var("XDG_CACHE_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".cache")))?;
+        Some(base.join("arualis/aligned").join(format!("{cache_key}.json")))
+    }
 }
 
 /// Try loading previously aligned verbatim lyrics from `~/.cache/arualis/aligned/`.
@@ -172,6 +218,8 @@ pub fn save_cached_alignment(cache_key: &str, lyrics: &SyncedLyrics) {
     if let Ok(json) = serde_json::to_string(lyrics) {
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, json).is_ok() {
+            // `std::fs::rename` atomically replaces an existing destination on both
+            // Unix and Windows (MoveFileExW + MOVEFILE_REPLACE_EXISTING).
             let _ = std::fs::rename(&tmp, &path);
         }
     }
@@ -181,25 +229,54 @@ fn get_ort_env() -> Option<&'static Environment> {
     ORT_ENV
         .get_or_init(|| {
             // GPU-first execution provider chain with automatic silent CPU fallback:
-            // ROCm (AMD Linux) -> CUDA (NVIDIA) -> DirectML (Windows) -> CPU
-            let eps = [
+            // Linux: ROCm -> CUDA -> CPU; Windows: DirectML -> CUDA -> CPU
+            #[cfg(target_os = "linux")]
+            let eps = vec![
                 ROCm::default().build(),
                 CUDA::default().build(),
-                DirectML::default().build(),
                 CPU::default().build(),
             ];
-            let candidates = [
-                std::env::var("ORT_DYLIB_PATH").ok(),
-                Some("/usr/lib/libonnxruntime.so".to_string()),
-                Some("/usr/lib/libonnxruntime.so.1".to_string()),
-                Some("/usr/local/lib/libonnxruntime.so".to_string()),
+            #[cfg(target_os = "windows")]
+            let eps = vec![
+                DirectML::default().build(),
+                CUDA::default().build(),
+                CPU::default().build(),
             ];
-            for cand in candidates.into_iter().flatten() {
-                if Path::new(&cand).exists() {
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            let eps = vec![CUDA::default().build(), CPU::default().build()];
+
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
+                if !p.trim().is_empty() {
+                    candidates.push(PathBuf::from(p));
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(dir) = exe.parent() {
+                        candidates.push(dir.join("onnxruntime.dll"));
+                    }
+                }
+                candidates.push(PathBuf::from("onnxruntime.dll"));
+                if let Ok(windir) = std::env::var("WINDIR") {
+                    candidates.push(PathBuf::from(windir).join("System32").join("onnxruntime.dll"));
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                candidates.push(PathBuf::from("/usr/lib/libonnxruntime.so"));
+                candidates.push(PathBuf::from("/usr/lib/libonnxruntime.so.1"));
+                candidates.push(PathBuf::from("/usr/local/lib/libonnxruntime.so"));
+            }
+
+            for cand in candidates {
+                if cand.exists() {
                     if let Ok(builder) = ort::init_from(&cand) {
                         if let Ok(env) = builder.with_execution_providers(eps.clone()).build() {
                             log::info!(
-                                "ONNX Runtime loaded from {cand} (EP chain: ROCm -> CUDA -> DirectML -> CPU)"
+                                "ONNX Runtime loaded from {} (GPU-first EP chain -> CPU fallback)",
+                                cand.display()
                             );
                             return Some(env);
                         }

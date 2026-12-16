@@ -79,7 +79,13 @@ impl Default for CoverAtmosphere {
 /// 3D atmosphere palette + 64×64 RGBA thumbnail.
 pub fn fetch_and_extract_cover(art_url: &str) -> Result<CoverAtmosphere, String> {
     let bytes = if let Some(path_str) = art_url.strip_prefix("file://") {
-        let decoded = percent_decode(path_str);
+        #[allow(unused_mut)]
+        let mut decoded = percent_decode(path_str);
+        // On Windows, `file:///C:/Users/...` decodes to `/C:/Users/...` — strip the leading `/`.
+        #[cfg(target_os = "windows")]
+        if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
+            decoded.remove(0);
+        }
         std::fs::read(Path::new(&decoded)).map_err(|e| format!("read local cover: {e}"))?
     } else if art_url.starts_with("http://") || art_url.starts_with("https://") {
         let agent = ureq::Agent::config_builder()

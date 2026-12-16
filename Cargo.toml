@@ -26,15 +26,37 @@ rfd = "0.15"
 env_logger = "0.11"
 log = "0.4"
 
-# Streaming media integration (MPRIS D-Bus, album cover color extraction, synced lyrics)
-zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
+# Streaming media integration (album cover color extraction, synced lyrics)
 ureq = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"
 # Optional local ONNX Runtime CTC forced alignment (`--features onnx-align`, dynamic GPU + CPU fallback)
-ort = { version = "2.0.0-rc.10", optional = true, default-features = false, features = ["std", "load-dynamic", "rocm", "cuda", "directml"] }
+# Pinned to the lockfile version; no `api-XX` feature is enabled, so ort-sys targets ORT_API_VERSION=17
+# (any onnxruntime.dll >= 1.17 loads; see WINDOWS_HANDOFF.md for the tested DLL versions).
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "cuda"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Linux MPRIS2 D-Bus media player integration
+zbus = { version = "5", default-features = false, features = ["blocking-api", "tokio"] }
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["rocm"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Windows native WASAPI Loopback + SMTC (System Media Transport Controls)
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+] }
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["directml"] }
 
 [features]
 default = []

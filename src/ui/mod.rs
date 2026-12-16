@@ -1,7 +1,8 @@
 mod inspector;
-mod lyrics;
+pub mod lyrics;
 
 use std::path::PathBuf;
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::time::Instant;
 
@@ -146,67 +147,11 @@ impl Default for HudState {
     }
 }
 
-/// Discover and load installed Linux system `.ttf` fonts (Sans + CJK + Monospace)
+/// Discover and load installed system `.ttf`/`.ttc` fonts (Sans + CJK + Monospace)
 /// so Chinese/Japanese/Korean track titles and UI text render crisply with zero `□□` tofu.
-/// Note: `egui`'s `ab_glyph` rasterizer requires TrueType (`.ttf`) outlines (CFF `.otf` fails silently).
+/// Note: `egui`'s `ab_glyph` rasterizer requires TrueType outlines (CFF `.otf` fails silently).
 pub fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-
-    let query_fc_match = |pattern: &str| -> Option<PathBuf> {
-        let out = Command::new("fc-match")
-            .args(["-f", "%{file}\n", pattern])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() { None } else { Some(PathBuf::from(s)) }
-    };
-
-    // Find a TrueType (.ttf) CJK font via `fc-list :lang=zh` (preferring Regular weight)
-    let find_cjk_ttf = || -> Option<PathBuf> {
-        if let Ok(out) = Command::new("fc-list")
-            .args([":lang=zh", "file"])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let mut ttf_paths: Vec<PathBuf> = text
-                    .lines()
-                    .filter_map(|l| l.split(':').next())
-                    .map(|p| p.trim())
-                    .filter(|p| p.to_ascii_lowercase().ends_with(".ttf"))
-                    .map(PathBuf::from)
-                    .collect();
-                // Prefer Regular, non-italic, non-bold weights first
-                ttf_paths.sort_by_key(|p| {
-                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-                    let mut score = 10;
-                    if name.contains("regular") { score -= 6; }
-                    if name.contains("italic") { score += 5; }
-                    if name.contains("bold") || name.contains("thin") || name.contains("extra") { score += 3; }
-                    score
-                });
-                if let Some(best) = ttf_paths.into_iter().next() {
-                    return Some(best);
-                }
-            }
-        }
-        // Fallback known Linux TTF paths
-        for p in [
-            "/usr/share/fonts/MapleMono-CN/MapleMono-CN-Regular.ttf",
-            "/usr/share/fonts/MapleMono-CN-unhinted/MapleMono-CN-Regular.ttf",
-            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttf",
-            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-        ] {
-            let pb = PathBuf::from(p);
-            if pb.exists() {
-                return Some(pb);
-            }
-        }
-        None
-    };
 
     let mut load_font = |key: &str, path: &PathBuf| -> bool {
         if let Ok(bytes) = std::fs::read(path) {
@@ -219,10 +164,124 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         }
     };
 
+    #[cfg(target_os = "windows")]
+    let (sans_font, cjk_font) = {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.trim().is_empty() {
+                dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+            }
+        }
+        if let Ok(windir) = std::env::var("WINDIR") {
+            if !windir.trim().is_empty() {
+                dirs.push(PathBuf::from(windir).join("Fonts"));
+            }
+        }
+        let fallback_dir = PathBuf::from(r"C:\Windows\Fonts");
+        if !dirs.iter().any(|d| d == &fallback_dir) {
+            dirs.push(fallback_dir);
+        }
+
+        let find_first = |names: &[&str]| -> Option<PathBuf> {
+            for name in names {
+                for dir in &dirs {
+                    let p = dir.join(name);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        };
+
+        let sans = find_first(&["segoeui.ttf", "arial.ttf", "calibri.ttf", "tahoma.ttf"]);
+        let cjk = find_first(&[
+            "msyh.ttc",
+            "msyh.ttf",
+            "YuGothR.ttc",
+            "simhei.ttf",
+            "simsun.ttc",
+            "meiryo.ttc",
+            "malgun.ttf",
+            "NotoSansSC-Regular.ttf",
+            "NotoSansCJK-Regular.ttc",
+            "wqy-microhei.ttc",
+            "wqy-zenhei.ttc",
+            "DroidSansFallbackFull.ttf",
+        ]);
+        (sans, cjk)
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let (sans_font, cjk_font) = {
+        let query_fc_match = |pattern: &str| -> Option<PathBuf> {
+            let out = Command::new("fc-match")
+                .args(["-f", "%{file}\n", pattern])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.is_empty() { None } else { Some(PathBuf::from(s)) }
+        };
+
+        // Find a TrueType (.ttf) CJK font via `fc-list :lang=zh` (preferring Regular weight)
+        let find_cjk_ttf = || -> Option<PathBuf> {
+            if let Ok(out) = Command::new("fc-list")
+                .args([":lang=zh", "file"])
+                .output()
+            {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let mut ttf_paths: Vec<PathBuf> = text
+                        .lines()
+                        .filter_map(|l| l.split(':').next())
+                        .map(|p| p.trim())
+                        .filter(|p| p.to_ascii_lowercase().ends_with(".ttf"))
+                        .map(PathBuf::from)
+                        .collect();
+                    // Prefer Regular, non-italic, non-bold weights first
+                    ttf_paths.sort_by_key(|p| {
+                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+                        let mut score = 10;
+                        if name.contains("regular") { score -= 6; }
+                        if name.contains("italic") { score += 5; }
+                        if name.contains("bold") || name.contains("thin") || name.contains("extra") { score += 3; }
+                        score
+                    });
+                    if let Some(best) = ttf_paths.into_iter().next() {
+                        return Some(best);
+                    }
+                }
+            }
+            // Fallback known Linux TTF paths
+            for p in [
+                "/usr/share/fonts/MapleMono-CN/MapleMono-CN-Regular.ttf",
+                "/usr/share/fonts/MapleMono-CN-unhinted/MapleMono-CN-Regular.ttf",
+                "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttf",
+                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            ] {
+                let pb = PathBuf::from(p);
+                if pb.exists() {
+                    return Some(pb);
+                }
+            }
+            None
+        };
+
+        let sans = query_fc_match("sans-serif:style=Regular")
+            .or_else(|| query_fc_match("sans-serif"))
+            .filter(|p| {
+                let lower = p.to_string_lossy().to_ascii_lowercase();
+                lower.ends_with(".ttf") || lower.ends_with(".ttc")
+            });
+        (sans, find_cjk_ttf())
+    };
+
     // 1. Load system Sans (if TTF/TTC) for clean Latin proportional UI
-    if let Some(p) = query_fc_match("sans-serif:style=Regular").or_else(|| query_fc_match("sans-serif")) {
-        let lower = p.to_string_lossy().to_ascii_lowercase();
-        if (lower.ends_with(".ttf") || lower.ends_with(".ttc")) && load_font("sys_sans", &p) {
+    if let Some(p) = sans_font {
+        if load_font("sys_sans", &p) {
             fonts
                 .families
                 .entry(FontFamily::Proportional)
@@ -231,8 +290,8 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         }
     }
 
-    // 2. Load system TrueType (.ttf) CJK font for BOTH Proportional and Monospace fallback
-    if let Some(cjk_ttf) = find_cjk_ttf() {
+    // 2. Load system TrueType CJK font for BOTH Proportional and Monospace fallback
+    if let Some(cjk_ttf) = cjk_font {
         if load_font("sys_cjk_ttf", &cjk_ttf) {
             let prop = fonts.families.entry(FontFamily::Proportional).or_default();
             // Insert right after sys_sans (or at front) so CJK glyphs ALWAYS resolve before built-in Latin-only fonts
