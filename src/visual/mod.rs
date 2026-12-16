@@ -109,6 +109,28 @@ impl CameraSequencePace {
     }
 }
 
+/// Floating player capsule dock position (lets desktop Dock users avoid OS Dock collisions!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DockPosition {
+    BottomCenter,
+    BottomRaised,
+    TopCenter,
+    BottomLeft,
+    BottomRight,
+}
+
+impl DockPosition {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BottomCenter => "底部居中 (默认)",
+            Self::BottomRaised => "底部抬高 (避让系统 Dock)",
+            Self::TopCenter => "顶部居中",
+            Self::BottomLeft => "左下角",
+            Self::BottomRight => "右下角",
+        }
+    }
+}
+
 /// Visual & camera configuration tunable from the Math Inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -132,6 +154,18 @@ pub struct VisualConfig {
     pub bloom_reactivity: f32,
     pub show_ridge_filaments: bool,
     pub show_floor_reflections: bool,
+    pub verbatim_lyrics: bool,
+    pub show_translation: bool,
+    pub lyric_offset_sec: f32,
+    // Tunable frosted-glass & sky-canopy appearance parameters
+    pub glass_blur_radius: f32,
+    pub glass_opacity: f32,
+    pub glass_frost_gain: f32,
+    pub glass_border_alpha: f32,
+    pub sky_wash_gain: f32,
+    pub ui_hdr_gain: f32,
+    pub ui_scale: f32,
+    pub dock_position: DockPosition,
 }
 
 impl Default for VisualConfig {
@@ -156,6 +190,17 @@ impl Default for VisualConfig {
             bloom_reactivity: 1.0,
             show_ridge_filaments: true,
             show_floor_reflections: true,
+            verbatim_lyrics: true,
+            show_translation: true,
+            lyric_offset_sec: 0.0,
+            glass_blur_radius: 4.0,
+            glass_opacity: 0.98,
+            glass_frost_gain: 0.29,
+            glass_border_alpha: 0.0,
+            sky_wash_gain: 0.004,
+            ui_hdr_gain: 1.0,
+            ui_scale: 1.25,
+            dock_position: DockPosition::BottomCenter,
         }
     }
 }
@@ -207,17 +252,22 @@ pub struct VisualizerScene {
     cover_scan_target: Vec<[f32; 3]>,
     cover_bg_cur: [f64; 4],
     cover_bg_target: [f64; 4],
-    /// Per-track subtle hue & rotational-chord phase variation (so same-album songs still shift mood!)
+    /// Per-track subtle hue, chord rotation & saturation tuning (so same-album songs feel distinct!)
     track_hue_cur: f32,
     track_hue_target: f32,
     track_rot_cur: f32,
     track_rot_target: f32,
+    track_sat_cur: f32,
+    track_sat_target: f32,
+    /// Post-long-interlude emotional climax color surge (`0.0..1.0`, bolder & richer sampling!)
+    climax_boost: f32,
 
-    // Manual orbit overrides
-    manual_override: bool,
-    pub manual_yaw: f32,
-    pub manual_pitch: f32,
-    pub manual_distance: f32,
+    // Bounded elastic manual orbit & zoom offsets (never overwrites `camera_pace`!
+    // Suppresses autonomous pacing while interacting, then glides smoothly back after 2.8s idle)
+    user_interact_timer: f32,
+    pub user_yaw_offset: f32,
+    pub user_pitch_offset: f32,
+    pub user_zoom_mul: f32,
 
     pub dots: Vec<BillboardDot>,
 }
@@ -245,32 +295,37 @@ impl VisualizerScene {
             smoothed_bpm: 120.0,
             cover_stops_cur: CoverAtmosphere::default().stops,
             cover_stops_target: CoverAtmosphere::default().stops,
-            cover_scan_cur: CoverAtmosphere::default().scan_grid,
-            cover_scan_target: CoverAtmosphere::default().scan_grid,
+            cover_scan_cur: CoverAtmosphere::default().scan_grid.to_vec(),
+            cover_scan_target: CoverAtmosphere::default().scan_grid.to_vec(),
             cover_bg_cur: CoverAtmosphere::default().bg_rgba,
             cover_bg_target: CoverAtmosphere::default().bg_rgba,
             track_hue_cur: 0.0,
             track_hue_target: 0.0,
             track_rot_cur: 0.0,
             track_rot_target: 0.0,
-            manual_override: false,
-            manual_yaw: 0.0,
-            manual_pitch: 0.20,
-            manual_distance: 28.0,
+            track_sat_cur: 1.0,
+            track_sat_target: 1.0,
+            climax_boost: 0.0,
+            user_interact_timer: 0.0,
+            user_yaw_offset: 0.0,
+            user_pitch_offset: 0.0,
+            user_zoom_mul: 1.0,
             dots: Vec::with_capacity(36_000),
         }
     }
 
+    /// Bounded additive orbit drag: never overwrites `camera_pace`; suppresses autonomous cuts
+    /// while dragging and for 2.8s after release, then smoothly relaxes back into the director!
     pub fn orbit_drag(&mut self, dx: f32, dy: f32) {
-        self.manual_override = true;
-        self.config.camera_pace = CameraSequencePace::Ac8Default;
-        self.manual_yaw -= dx * 0.005;
-        self.manual_pitch = (self.manual_pitch + dy * 0.005).clamp(0.05, 1.35);
+        self.user_interact_timer = 2.8;
+        self.user_yaw_offset = (self.user_yaw_offset - dx * 0.0045).clamp(-0.90, 0.90);
+        self.user_pitch_offset = (self.user_pitch_offset + dy * 0.0040).clamp(-0.30, 0.52);
     }
 
+    /// Bounded additive zoom scroll: never overwrites `camera_pace`; suppresses cuts while zooming.
     pub fn zoom_scroll(&mut self, delta: f32) {
-        self.manual_override = true;
-        self.manual_distance = (self.manual_distance * (1.0 - delta * 0.08)).clamp(10.0, 75.0);
+        self.user_interact_timer = 2.8;
+        self.user_zoom_mul = (self.user_zoom_mul * (1.0 - delta * 0.075)).clamp(0.58, 1.65);
     }
 
     pub fn set_cover_atmosphere(&mut self, atmo: &CoverAtmosphere) {
@@ -282,18 +337,38 @@ impl VisualizerScene {
         self.director.set_cover_mood(atmo.mood);
     }
 
-    /// Derive a tasteful per-track hue shift (±18°) and cover-rotation angle offset
-    /// whenever the track changes — even when two tracks share the exact same album cover!
+    /// Derive a tasteful per-track hue shift (±30°), cover-rotation quadrant, and saturation
+    /// personality whenever the track changes — so tracks sharing the same album cover each have
+    /// their own distinct color grading!
     pub fn set_track_variation(&mut self, seed: u64) {
         let u_hue = ((seed & 0xFFFF) as f32) / 65535.0; // 0..1
         let u_rot = (((seed >> 16) & 0xFFFF) as f32) / 65535.0; // 0..1
-        // ±0.055 hue shift (±20°): noticeably fresh mood while staying faithful to the album!
-        self.track_hue_target = (u_hue * 2.0 - 1.0) * 0.055;
+        let u_sat = (((seed >> 32) & 0xFFFF) as f32) / 65535.0; // 0..1
+        // ±0.085 hue shift (±30°): unmistakably fresh mood while staying faithful to the album!
+        self.track_hue_target = (u_hue * 2.0 - 1.0) * 0.085;
         // Rotate starting chord to a fresh quadrant of the cover
         self.track_rot_target = u_rot * TAU;
+        // Per-track saturation personality (0.90 .. 1.20)
+        self.track_sat_target = 0.90 + u_sat * 0.30;
+        self.climax_boost = 0.0;
         // Clear previous track's smoothed BPM & director lyric/emotion state
         self.smoothed_bpm = 120.0;
         self.director.on_track_changed();
+    }
+
+    /// Gently rotate the cover color-chord angle & subtle hue drift during long instrumental interludes.
+    pub fn nudge_cover_chord(&mut self) {
+        self.track_rot_target = (self.track_rot_target + 1.15) % TAU;
+        self.track_hue_target = (self.track_hue_target + 0.032).clamp(-0.095, 0.095);
+    }
+
+    /// Trigger an aggressive, emotionally richer color surge right after a long instrumental bridge
+    /// as the music enters its final chorus / climax!
+    pub fn trigger_climax_color_surge(&mut self) {
+        self.climax_boost = 1.0;
+        self.track_rot_target = (self.track_rot_target + 1.95) % TAU;
+        let dir = if self.track_hue_target >= 0.0 { 1.0 } else { -1.0 };
+        self.track_hue_target = (self.track_hue_target + dir * 0.045).clamp(-0.11, 0.11);
     }
 
     /// Bilinearly sample the 64×64 cover scan grid at normalized `(u, v) ∈ [0, 1]^2`.
@@ -310,15 +385,36 @@ impl VisualizerScene {
         }
     }
 
+    /// Calm atmosphere-only 3-stop sky canopy palette (derived from cover shadow/atmosphere stops,
+    /// deliberately keeping the vivid subject color `stops[1]` exclusive to the 3D wave & lasers!).
+    pub fn ambient_sky_stops(&self) -> ([[f32; 3]; 3], f32) {
+        let (s0, s2) = if self.config.palette == ColorPalette::CoverAuto {
+            (self.cover_stops_cur[0], self.cover_stops_cur[2])
+        } else {
+            let p = self.config.palette;
+            (
+                p.sample_u_with_cover(0.12, 20, 0.55, &self.cover_stops_cur),
+                p.sample_u_with_cover(0.88, 104, 0.55, &self.cover_stops_cur),
+            )
+        };
+        // Mid-canopy velvet atmosphere: blend of shadow + rim atmosphere, gently deepened
+        let mid = [
+            (s0[0] * 0.55 + s2[0] * 0.45) * 0.78,
+            (s0[1] * 0.55 + s2[1] * 0.45) * 0.78,
+            (s0[2] * 0.55 + s2[2] * 0.45) * 0.84,
+        ];
+        ([s0, mid, s2], 0.0)
+    }
+
     pub fn reset_camera(&mut self) {
-        self.manual_override = false;
-        self.manual_yaw = 0.0;
-        self.manual_pitch = 0.20;
-        self.manual_distance = 28.0;
+        self.user_interact_timer = 0.0;
+        self.user_yaw_offset = 0.0;
+        self.user_pitch_offset = 0.0;
+        self.user_zoom_mul = 1.0;
     }
 
     pub fn next_camera_shot(&mut self) {
-        self.manual_override = false;
+        self.user_interact_timer = 0.0;
         if self.config.camera_pace == CameraSequencePace::Ac8Default {
             self.config.camera_pace = CameraSequencePace::Middle;
         }
@@ -416,6 +512,10 @@ impl VisualizerScene {
         }
         self.track_hue_cur += (self.track_hue_target - self.track_hue_cur) * cover_alpha;
         self.track_rot_cur += (self.track_rot_target - self.track_rot_cur) * cover_alpha;
+        self.track_sat_cur += (self.track_sat_target - self.track_sat_cur) * cover_alpha;
+        if self.climax_boost > 0.0 {
+            self.climax_boost = (self.climax_boost - dt / 38.0).max(0.0);
+        }
 
         // Smooth BPM & instantaneous loudness envelope for reactive Bloom and BPM-coupled wave speed
         let bpm_alpha = 1.0 - (-dt * 1.6).exp();
@@ -511,6 +611,27 @@ impl VisualizerScene {
             self.config.height_scale,
         );
 
+        // Count down manual-interaction hold; once idle, smoothly relax user orbit/zoom back to neutral
+        // so the autonomous camera director seamlessly resumes without jarring snaps!
+        let user_interacting = self.user_interact_timer > 0.0;
+        if self.user_interact_timer > 0.0 {
+            self.user_interact_timer = (self.user_interact_timer - dt).max(0.0);
+        } else {
+            let relax_k = 1.0 - (-dt * 1.45).exp();
+            self.user_yaw_offset *= 1.0 - relax_k;
+            self.user_pitch_offset *= 1.0 - relax_k;
+            self.user_zoom_mul += (1.0 - self.user_zoom_mul) * relax_k;
+            if self.user_yaw_offset.abs() < 1e-4 {
+                self.user_yaw_offset = 0.0;
+            }
+            if self.user_pitch_offset.abs() < 1e-4 {
+                self.user_pitch_offset = 0.0;
+            }
+            if (self.user_zoom_mul - 1.0).abs() < 1e-4 {
+                self.user_zoom_mul = 1.0;
+            }
+        }
+
         let z_horizon = HORIZON_ROW_Z as f32 * CELL_Z;
         let desired_pose = self.director.step(
             dt,
@@ -525,10 +646,10 @@ impl VisualizerScene {
             lyric_phrase,
             track_progress,
             z_horizon,
-            self.manual_override,
-            self.manual_yaw,
-            self.manual_pitch,
-            self.manual_distance,
+            user_interacting,
+            self.user_yaw_offset,
+            self.user_pitch_offset,
+            self.user_zoom_mul,
         );
         let min_y_clearance = if self.config.layout == VisualLayout::Ac8HorizonField {
             self.sample_field_height_at(desired_pose.pos.x, desired_pose.pos.z) + 1.85
@@ -800,13 +921,23 @@ impl VisualizerScene {
                     let u_color = ((u - 0.16) / 0.68).clamp(0.0, 1.0);
                     col_base_rgb[c] = if palette == ColorPalette::CoverAuto {
                         let s = u_color * 2.0 - 1.0; // -1..+1 along rotating diameter
-                        let cu = 0.5 + 0.44 * s * cos_h;
-                        let cv = 0.5 + 0.44 * s * sin_h;
+                        let reach = 0.44 + 0.04 * self.climax_boost;
+                        let cu = 0.5 + reach * s * cos_h;
+                        let cv = 0.5 + reach * s * sin_h;
                         let scan = self.sample_cover_scan(cu, cv);
+                        let raw = [
+                            base_foundation[0] * 0.16 + scan[0] * 0.84,
+                            base_foundation[1] * 0.16 + scan[1] * 0.84,
+                            base_foundation[2] * 0.16 + scan[2] * 0.84,
+                        ];
+                        // Apply per-track hue/saturation personality + post-interlude climax color surge!
+                        let shifted = track_rotator.apply(raw);
+                        let eff_sat = self.track_sat_cur * (1.0 + 0.34 * self.climax_boost);
+                        let luma = shifted[0] * 0.2126 + shifted[1] * 0.7152 + shifted[2] * 0.0722;
                         [
-                            base_foundation[0] * 0.18 + scan[0] * 0.82,
-                            base_foundation[1] * 0.18 + scan[1] * 0.82,
-                            base_foundation[2] * 0.18 + scan[2] * 0.82,
+                            (luma + (shifted[0] - luma) * eff_sat).clamp(0.0, 1.35),
+                            (luma + (shifted[1] - luma) * eff_sat).clamp(0.0, 1.35),
+                            (luma + (shifted[2] - luma) * eff_sat).clamp(0.0, 1.35),
                         ]
                     } else {
                         palette.sample_u_with_cover(u_color, c, 0.35, &self.cover_stops_cur)

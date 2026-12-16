@@ -646,10 +646,10 @@ impl CameraDirector {
         lyric_phrase: Option<(usize, f32)>,
         track_progress: Option<f32>,
         z_horizon: f32,
-        manual_override: bool,
-        manual_yaw: f32,
-        manual_pitch: f32,
-        manual_distance: f32,
+        user_interacting: bool,
+        user_yaw_offset: f32,
+        user_pitch_offset: f32,
+        user_zoom_mul: f32,
     ) -> CameraPose {
         // 1. Detect audio silence / paused playback -> gracefully freeze camera motion & cuts
         let audio_active =
@@ -667,7 +667,9 @@ impl CameraDirector {
                 self.motion_scale += (0.0 - self.motion_scale) * pause_a;
             }
         }
-        let eff_dt = dt * self.motion_scale;
+        // Suppress autonomous camera motion & pacing while the user is actively dragging/zooming!
+        let interact_scale = if user_interacting { 0.10 } else { 1.0 };
+        let eff_dt = dt * self.motion_scale * interact_scale;
         self.motion_time += eff_dt;
         let t = self.motion_time;
 
@@ -737,25 +739,6 @@ impl CameraDirector {
             }
         }
 
-        if manual_override {
-            self.pending_cut = false;
-            let r = manual_distance;
-            let pos = Vec3::new(
-                r * manual_pitch.cos() * manual_yaw.sin(),
-                r * manual_pitch.sin() + 1.8,
-                r * manual_pitch.cos() * manual_yaw.cos(),
-            );
-            let target = Vec3::new(self.protagonist_x * 0.22, 2.5, -10.0);
-            return CameraPose {
-                pos,
-                target,
-                fov_deg: 58.0,
-                roll_rad: 0.0,
-                focal_dist: pos.distance(Vec3::new(self.protagonist_x * 0.25, 2.5, z_horizon)),
-                hard_cut: false,
-            };
-        }
-
         if pace == CameraSequencePace::Ac8Default {
             self.pending_cut = false;
             let sway_x = (t * 0.14).sin() * 1.8 + self.protagonist_x * 0.14;
@@ -771,14 +754,19 @@ impl CameraDirector {
                 z_horizon,
             );
             let fov = 57.0 - loudness_env * 1.0;
-            return CameraPose {
-                pos,
-                target,
-                fov_deg: fov.clamp(53.0, 61.0),
-                roll_rad: (t * 0.11).sin() * 0.010,
-                focal_dist: pos.distance(target),
-                hard_cut: false,
-            };
+            return apply_user_orbit_offset(
+                CameraPose {
+                    pos,
+                    target,
+                    fov_deg: fov.clamp(53.0, 61.0),
+                    roll_rad: (t * 0.11).sin() * 0.010,
+                    focal_dist: pos.distance(target),
+                    hard_cut: false,
+                },
+                user_yaw_offset,
+                user_pitch_offset,
+                user_zoom_mul,
+            );
         }
 
         self.shot_elapsed += eff_dt;
@@ -786,7 +774,8 @@ impl CameraDirector {
         let mut hard_cut = self.pending_cut;
         self.pending_cut = false;
 
-        if !hard_cut && !self.is_paused_by_silence && self.motion_scale > 0.25 {
+        // Suppress automatic shot cuts while user is manually orbiting/zooming!
+        if !hard_cut && !user_interacting && !self.is_paused_by_silence && self.motion_scale > 0.25 {
             let is_long_take = self.current_shot.framing() == ShotFraming::LongTake;
             let p_scale = Self::pace_scale(pace);
             let min_hold = if is_long_take {
@@ -1031,14 +1020,19 @@ impl CameraDirector {
         let roll_rad = (base_roll_deg * roll_scale).to_radians();
         let focal_dist = pos.distance(hero_stage).clamp(12.0, 95.0);
 
-        CameraPose {
-            pos,
-            target,
-            fov_deg,
-            roll_rad,
-            focal_dist,
-            hard_cut,
-        }
+        apply_user_orbit_offset(
+            CameraPose {
+                pos,
+                target,
+                fov_deg,
+                roll_rad,
+                focal_dist,
+                hard_cut,
+            },
+            user_yaw_offset,
+            user_pitch_offset,
+            user_zoom_mul,
+        )
     }
 
     /// Apply pose to the smoothed live camera state (instant 1-frame snap on Hard Cut!).
@@ -1086,4 +1080,33 @@ impl CameraDirector {
         let view = Mat4::look_at_rh(self.pos, self.target, up);
         (proj * view, self.pos, right, up)
     }
+}
+
+/// Apply bounded additive spherical orbit + zoom around `pose.target` without altering `camera_pace`.
+fn apply_user_orbit_offset(
+    mut pose: CameraPose,
+    yaw_offset: f32,
+    pitch_offset: f32,
+    zoom_mul: f32,
+) -> CameraPose {
+    if yaw_offset.abs() < 1e-4 && pitch_offset.abs() < 1e-4 && (zoom_mul - 1.0).abs() < 1e-4 {
+        return pose;
+    }
+    let rel = pose.pos - pose.target;
+    let r = rel.length().max(4.0);
+    let base_pitch = (rel.y / r).clamp(-0.98, 0.98).asin();
+    let base_yaw = rel.x.atan2(rel.z);
+
+    let new_r = (r * zoom_mul).clamp(9.0, 92.0);
+    let new_pitch = (base_pitch + pitch_offset).clamp(0.03, 1.25);
+    let new_yaw = base_yaw + yaw_offset;
+
+    pose.pos = pose.target
+        + Vec3::new(
+            new_r * new_pitch.cos() * new_yaw.sin(),
+            new_r * new_pitch.sin(),
+            new_r * new_pitch.cos() * new_yaw.cos(),
+        );
+    pose.focal_dist = pose.pos.distance(pose.target).clamp(10.0, 95.0);
+    pose
 }

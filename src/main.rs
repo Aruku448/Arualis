@@ -20,7 +20,7 @@ use audio::AudioEngine;
 use config::AppConfig;
 use render::Renderer;
 use streaming::{MprisCommand, StreamingHub};
-use ui::{draw_hud, install_system_fonts, switch_track, HudState};
+use ui::{draw_hud, install_system_fonts, switch_track, DrawerTab, HudState};
 use visual::{ColorPalette, VisualizerScene};
 
 struct App {
@@ -35,10 +35,13 @@ struct App {
     hud: HudState,
     applied_atmo_version: u64,
     applied_track_version: u64,
+    last_local_track_ptr: usize,
+    last_was_loopback: bool,
     last_saved_config: AppConfig,
     last_save_check: Instant,
 
     last_frame: Instant,
+    next_frame_at: Instant,
     fps_smooth: f32,
     dragging_orbit: bool,
     last_cursor: Option<(f64, f64)>,
@@ -97,9 +100,12 @@ impl App {
             hud,
             applied_atmo_version: 0,
             applied_track_version: 0,
+            last_local_track_ptr: 0,
+            last_was_loopback: !loaded_cli,
             last_saved_config: initial_saved,
             last_save_check: Instant::now(),
             last_frame: Instant::now(),
+            next_frame_at: Instant::now(),
             fps_smooth: 60.0,
             dragging_orbit: false,
             last_cursor: None,
@@ -207,10 +213,10 @@ impl ApplicationHandler for App {
                             }
                         }
                         KeyCode::KeyM => {
-                            self.hud.show_inspector = !self.hud.show_inspector;
+                            self.hud.toggle_drawer(DrawerTab::Studio);
                         }
                         KeyCode::KeyP => {
-                            self.hud.show_playlist = !self.hud.show_playlist;
+                            self.hud.toggle_drawer(DrawerTab::Queue);
                         }
                         KeyCode::KeyH => {
                             self.hud.zen_mode = !self.hud.zen_mode;
@@ -296,20 +302,56 @@ impl ApplicationHandler for App {
                 self.last_frame = now;
                 self.fps_smooth = self.fps_smooth * 0.92 + (1.0 / dt) * 0.08;
 
-                // Sync DSP config to streaming loopback capture
-                let cur_dsp = self.audio.lock_control().dsp_config;
+                // Sync DSP config to streaming loopback capture & detect active local track changes
+                let (cur_dsp, local_track_opt, local_pos_smooth) = {
+                    let ctrl = self.audio.lock_control();
+                    let tr = ctrl.playlist.get(ctrl.current_track).cloned();
+                    let pos = tr.as_ref().map(|t| {
+                        let base = ctrl.playhead_sample as f64 / t.sample_rate.max(1) as f64;
+                        if ctrl.playing {
+                            (base + ctrl.playhead_updated_at.elapsed().as_secs_f64().min(0.08))
+                                .min(t.duration_sec())
+                        } else {
+                            base
+                        }
+                    });
+                    (ctrl.dsp_config, tr, pos)
+                };
                 self.streaming.set_dsp_config(cur_dsp);
 
-                // Sync extracted album-cover atmosphere & per-track mood variation into 3D scene
-                let stream_snap = self.streaming.snapshot();
-                if stream_snap.atmosphere_version != self.applied_atmo_version {
-                    self.applied_atmo_version = stream_snap.atmosphere_version;
-                    self.scene.set_cover_atmosphere(&stream_snap.atmosphere);
+                if !self.streaming.loopback_active {
+                    if let Some(ref tr) = local_track_opt {
+                        let ptr = Arc::as_ptr(tr) as usize;
+                        if ptr != self.last_local_track_ptr {
+                            self.last_local_track_ptr = ptr;
+                            self.streaming.resolve_local_track(tr);
+                        }
+                    }
                 }
-                if stream_snap.track_version != self.applied_track_version {
-                    self.applied_track_version = stream_snap.track_version;
-                    self.scene.set_track_variation(stream_snap.track_seed);
-                    self.streaming.notify_track_changed();
+
+                // Force scene atmosphere & track-variation refresh when switching Streaming <-> Local
+                if self.streaming.loopback_active != self.last_was_loopback {
+                    self.last_was_loopback = self.streaming.loopback_active;
+                    self.applied_atmo_version = u64::MAX;
+                    self.applied_track_version = u64::MAX;
+                }
+
+                // Sync extracted album-cover atmosphere & per-track mood variation into 3D scene
+                let active_snap = if self.streaming.loopback_active {
+                    self.streaming.snapshot()
+                } else {
+                    self.streaming.local_snapshot()
+                };
+                if active_snap.atmosphere_version != self.applied_atmo_version {
+                    self.applied_atmo_version = active_snap.atmosphere_version;
+                    self.scene.set_cover_atmosphere(&active_snap.atmosphere);
+                }
+                if active_snap.track_version != self.applied_track_version {
+                    self.applied_track_version = active_snap.track_version;
+                    self.scene.set_track_variation(active_snap.track_seed);
+                    if self.streaming.loopback_active {
+                        self.streaming.notify_track_changed();
+                    }
                 }
 
                 // Lock-free seqlock read from active audio source (PipeWire loopback or local file)
@@ -318,17 +360,25 @@ impl ApplicationHandler for App {
                 } else {
                     self.audio.bridge.read()
                 };
-                let lyric_phrase = stream_snap
-                    .track
-                    .as_ref()
-                    .and_then(|t| stream_snap.lyrics.active_phrase_at(t.interpolated_position()));
-                let track_progress = stream_snap.track.as_ref().and_then(|t| {
-                    if t.length_sec > 5.0 {
-                        Some((t.interpolated_position() / t.length_sec).clamp(0.0, 1.0) as f32)
-                    } else {
-                        None
-                    }
+                let (active_pos_opt, active_len_opt) = if self.streaming.loopback_active {
+                    (
+                        active_snap.track.as_ref().map(|t| t.interpolated_position()),
+                        active_snap.track.as_ref().map(|t| t.length_sec),
+                    )
+                } else if let Some(ref tr) = local_track_opt {
+                    (local_pos_smooth, Some(tr.duration_sec()))
+                } else {
+                    (None, None)
+                };
+                let lyric_phrase = active_pos_opt.and_then(|pos| {
+                    active_snap
+                        .lyrics
+                        .active_phrase_at((pos + self.scene.config.lyric_offset_sec as f64).max(0.0))
                 });
+                let track_progress = match (active_pos_opt, active_len_opt) {
+                    (Some(pos), Some(len)) if len > 5.0 => Some((pos / len).clamp(0.0, 1.0) as f32),
+                    _ => None,
+                };
                 self.scene.update(dt, &metrics, lyric_phrase, track_progress);
 
                 let raw_input = egui_state.take_egui_input(window);
@@ -338,9 +388,10 @@ impl ApplicationHandler for App {
                         &mut self.hud,
                         &self.audio,
                         &mut self.streaming,
-                        &stream_snap,
+                        &active_snap,
                         &mut self.scene,
                         &metrics,
+                        dt,
                         self.fps_smooth,
                     );
                 });
@@ -356,25 +407,42 @@ impl ApplicationHandler for App {
                         &self.egui_ctx,
                         full_output,
                         screen_desc,
+                        self.hud.glass_specs,
                     ) {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             let size = window.inner_size();
-                            renderer.resize(size);
+                            renderer.force_reconfigure(size);
                         }
                         Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
                         Err(e) => log::warn!("Surface error: {e:?}"),
                     }
                 }
+                // Pace Mailbox rendering cleanly to the monitor's native refresh rate (e.g. 180 Hz):
+                // keeps Mailbox's zero-tearing + stall-free resize while dropping CPU from 99% to ~10%!
+                let refresh_hz = window
+                    .current_monitor()
+                    .and_then(|m| m.refresh_rate_millihertz())
+                    .map(|mhz| (mhz as f64 / 1000.0).clamp(30.0, 360.0))
+                    .unwrap_or(180.0);
+                let frame_dur = std::time::Duration::from_secs_f64(1.0 / refresh_hz);
+                let after_render = Instant::now();
+                self.next_frame_at = (self.next_frame_at + frame_dur).max(after_render);
                 self.save_config_if_dirty(false);
             }
             _ => {}
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        if now >= self.next_frame_at {
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::Wait);
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
         }
     }
 }
@@ -382,7 +450,7 @@ impl ApplicationHandler for App {
 fn main() {
     env_logger::init();
     let event_loop = EventLoop::new().expect("Failed to create event loop");
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new();
     event_loop.run_app(&mut app).expect("Event loop error");
 }

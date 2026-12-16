@@ -1,15 +1,16 @@
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey, StandardVisualKey};
 use symphonia::core::probe::Hint;
 
 /// Offline precomputed waveform thumbnail (mirrors `LiveSoundWaveThumbnailRecord` in §5.1).
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct WaveThumbnail {
     /// `(rms, peak)` per bin in `[0, 1]`.
@@ -50,9 +51,62 @@ impl WaveThumbnail {
 #[derive(Debug, Clone)]
 pub struct DecodedTrack {
     pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub source_path: Option<PathBuf>,
+    pub embedded_cover: Option<Vec<u8>>,
+    pub embedded_lyrics: Option<String>,
     pub sample_rate: u32,
     pub samples: Vec<[f32; 2]>,
+    #[allow(dead_code)]
     pub thumbnail: WaveThumbnail,
+}
+
+impl DecodedTrack {
+    pub fn duration_sec(&self) -> f64 {
+        if self.sample_rate > 0 {
+            self.samples.len() as f64 / self.sample_rate as f64
+        } else {
+            0.0
+        }
+    }
+}
+
+fn absorb_metadata_revision(
+    rev: &MetadataRevision,
+    title: &mut String,
+    artist: &mut String,
+    album: &mut String,
+    embedded_lyrics: &mut Option<String>,
+    embedded_cover: &mut Option<Vec<u8>>,
+) {
+    for tag in rev.tags() {
+        let val = tag.value.to_string();
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match tag.std_key {
+            Some(StandardTagKey::TrackTitle) if title.is_empty() => *title = trimmed.to_string(),
+            Some(StandardTagKey::Artist) if artist.is_empty() => *artist = trimmed.to_string(),
+            Some(StandardTagKey::AlbumArtist) if artist.is_empty() => *artist = trimmed.to_string(),
+            Some(StandardTagKey::Album) if album.is_empty() => *album = trimmed.to_string(),
+            Some(StandardTagKey::Lyrics) if embedded_lyrics.is_none() => {
+                *embedded_lyrics = Some(trimmed.to_string());
+            }
+            _ => {}
+        }
+    }
+    if embedded_cover.is_none() && !rev.visuals().is_empty() {
+        let chosen = rev
+            .visuals()
+            .iter()
+            .find(|v| v.usage == Some(StandardVisualKey::FrontCover))
+            .unwrap_or(&rev.visuals()[0]);
+        if !chosen.data.is_empty() {
+            *embedded_cover = Some(chosen.data.to_vec());
+        }
+    }
 }
 
 /// Decode an audio file via `symphonia` while preserving its native sample rate
@@ -66,7 +120,7 @@ pub fn load_audio_file(path: &Path) -> Result<DecodedTrack, String> {
         hint.with_extension(ext);
     }
 
-    let probed = symphonia::default::get_probe()
+    let mut probed = symphonia::default::get_probe()
         .format(
             &hint,
             mss,
@@ -75,7 +129,36 @@ pub fn load_audio_file(path: &Path) -> Result<DecodedTrack, String> {
         )
         .map_err(|e| format!("Unsupported format: {}", e))?;
 
+    let mut tag_title = String::new();
+    let mut tag_artist = String::new();
+    let mut tag_album = String::new();
+    let mut embedded_lyrics: Option<String> = None;
+    let mut embedded_cover: Option<Vec<u8>> = None;
+
+    if let Some(mut container_meta) = probed.metadata.get() {
+        if let Some(rev) = container_meta.skip_to_latest() {
+            absorb_metadata_revision(
+                rev,
+                &mut tag_title,
+                &mut tag_artist,
+                &mut tag_album,
+                &mut embedded_lyrics,
+                &mut embedded_cover,
+            );
+        }
+    }
+
     let mut format = probed.format;
+    if let Some(rev) = format.metadata().skip_to_latest() {
+        absorb_metadata_revision(
+            rev,
+            &mut tag_title,
+            &mut tag_artist,
+            &mut tag_album,
+            &mut embedded_lyrics,
+            &mut embedded_cover,
+        );
+    }
     let track = format
         .tracks()
         .iter()
@@ -149,14 +232,32 @@ pub fn load_audio_file(path: &Path) -> Result<DecodedTrack, String> {
     }
 
     let thumbnail = WaveThumbnail::from_stereo(&samples, 256);
-    let title = path
+    let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Unknown Track")
-        .to_string();
+        .trim();
+
+    // Smart filename fallback (`Artist - Title.flac`) when ID3/Vorbis tags are absent
+    if tag_title.is_empty() {
+        if let Some((left, right)) = stem.split_once(" - ") {
+            let clean_left = left.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
+            if tag_artist.is_empty() && !clean_left.is_empty() {
+                tag_artist = clean_left.trim().to_string();
+            }
+            tag_title = right.trim().to_string();
+        } else {
+            tag_title = stem.to_string();
+        }
+    }
 
     Ok(DecodedTrack {
-        title,
+        title: tag_title,
+        artist: tag_artist,
+        album: tag_album,
+        source_path: Some(path.to_path_buf()),
+        embedded_cover,
+        embedded_lyrics,
         sample_rate: src_rate,
         samples,
         thumbnail,

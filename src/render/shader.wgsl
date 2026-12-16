@@ -364,10 +364,123 @@ fn fs_bloom_upsample(in: FullscreenOut) -> @location(0) vec4<f32> {
 @group(0) @binding(0) var hdr_scene_tex: texture_2d<f32>;
 @group(0) @binding(1) var bloom_tex: texture_2d<f32>;
 @group(0) @binding(2) var comp_sampler: sampler;
-// x = bloom_intensity, y = brightness_gain, z = output_mode (0=SDR Rec.709, 1=HDR scRGB), w = agx_sat
-@group(0) @binding(3) var<uniform> comp_params: vec4<f32>;
+struct CompositeUniforms {
+    // x = bloom_intensity, y = brightness_gain, z = output_mode (0=SDR Rec.709, 1=HDR scRGB), w = agx_sat
+    params: vec4<f32>,
+    // Physical pixel-space floating dock capsule [center_x, center_y, half_w, half_h]
+    dock_rect: vec4<f32>,
+    // x = corner_radius_px, y = glass_alpha (0..1), z = screen_w_px, w = screen_h_px
+    dock_style: vec4<f32>,
+    // Physical pixel-space floating control drawer [center_x, center_y, half_w, half_h]
+    drawer_rect: vec4<f32>,
+    // x = corner_radius_px, y = drawer_alpha (0..1), z = time_sec, w = music_energy (0..1)
+    drawer_style: vec4<f32>,
+    // Album-cover living atmospheric sky stops (bg_col0.w = showcase, bg_col1.w = sky_wash_gain, bg_col2.w = ui_hdr_gain)
+    bg_col0: vec4<f32>,
+    bg_col1: vec4<f32>,
+    bg_col2: vec4<f32>,
+    // x = blur_radius, y = glass_opacity, z = frost_gain, w = border_alpha
+    glass_tuning: vec4<f32>,
+    // Album color-infusion radial wave: [origin_u, origin_v, eased_progress (0..1), strength (0..1)]
+    ripple: vec4<f32>,
+};
+@group(0) @binding(3) var<uniform> comp: CompositeUniforms;
 // Crisp offscreen Rgba8UnormSrgb egui HUD layer (hardware sRGB-decoded to linear light!)
 @group(0) @binding(4) var ui_overlay_tex: texture_2d<f32>;
+// Ultra-coarse 1/16-res 4x-downsampled mip3 for huge creamy watercolor frosted-glass diffusion!
+@group(0) @binding(5) var bloom_coarse_tex: texture_2d<f32>;
+
+fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - b + vec2<f32>(r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+struct GlassEval {
+    color: vec3<f32>,
+    rim: vec3<f32>,
+    shadow: f32,
+};
+
+fn eval_frosted_glass(
+    uv: vec2<f32>,
+    screen_px: vec2<f32>,
+    rect: vec4<f32>,
+    radius: f32,
+    alpha: f32,
+    brightness: f32,
+    cur_hdr: vec3<f32>,
+    cur_rim: vec3<f32>,
+    cur_shadow: f32,
+) -> GlassEval {
+    var out = GlassEval(cur_hdr, cur_rim, cur_shadow);
+    if (alpha <= 0.01 || rect.z <= 1.0) {
+        return out;
+    }
+    let px = uv * screen_px;
+    let rel = px - rect.xy;
+    let d = sd_round_box(rel, rect.zw, radius);
+
+    // Soft ambient drop shadow outside the frosted glass surface
+    let sh = exp(-max(d, 0.0) * 0.095) * (1.0 - smoothstep(0.0, -1.5, d));
+    out.shadow *= (1.0 - sh * 0.50 * alpha);
+
+    let mask = smoothstep(1.0, -1.0, d) * alpha;
+    if (mask > 0.001) {
+        // Ultra-wide creamy watercolor diffusion (大晕染):
+        // 9-tap wide Gaussian over 1/16-res mip3 (already 4x Jimenez-blurred!) + soft mip0 detail fill
+        let r_scale = max(comp.glass_tuning.x, 0.25);
+        let ow = vec2<f32>(0.024, 0.038) * r_scale;
+        let lo = vec2<f32>(0.004);
+        let hi = vec2<f32>(0.996);
+
+        var wide = textureSample(bloom_coarse_tex, comp_sampler, uv).rgb * 0.24;
+        wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( ow.x,  0.0), lo, hi)).rgb * 0.11;
+        wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>(-ow.x,  0.0), lo, hi)).rgb * 0.11;
+        wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( 0.0,  ow.y), lo, hi)).rgb * 0.11;
+        wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( 0.0, -ow.y), lo, hi)).rgb * 0.11;
+        wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( ow.x,  ow.y), lo, hi)).rgb * 0.08;
+        wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>(-ow.x,  ow.y), lo, hi)).rgb * 0.08;
+        wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( ow.x, -ow.y), lo, hi)).rgb * 0.08;
+        wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>(-ow.x, -ow.y), lo, hi)).rgb * 0.08;
+
+        // Second broader 5-tap mip3 bloom wash for huge velvety bokeh spread
+        let ow2 = ow * 2.1;
+        var wash = wide * 0.56;
+        wash += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( ow2.x,  ow2.y), lo, hi)).rgb * 0.11;
+        wash += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>(-ow2.x,  ow2.y), lo, hi)).rgb * 0.11;
+        wash += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( ow2.x, -ow2.y), lo, hi)).rgb * 0.11;
+        wash += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>(-ow2.x, -ow2.y), lo, hi)).rgb * 0.11;
+
+        // Subtle mid-res mip0 lift so local bright ribbons still whisper softly through the frost
+        let o1 = vec2<f32>(0.016, 0.026) * r_scale;
+        var mid_frost = textureSample(bloom_tex, comp_sampler, uv).rgb * 0.36;
+        mid_frost += textureSample(bloom_tex, comp_sampler, clamp(uv + vec2<f32>( o1.x,  o1.y), lo, hi)).rgb * 0.16;
+        mid_frost += textureSample(bloom_tex, comp_sampler, clamp(uv + vec2<f32>(-o1.x,  o1.y), lo, hi)).rgb * 0.16;
+        mid_frost += textureSample(bloom_tex, comp_sampler, clamp(uv + vec2<f32>( o1.x, -o1.y), lo, hi)).rgb * 0.16;
+        mid_frost += textureSample(bloom_tex, comp_sampler, clamp(uv + vec2<f32>(-o1.x, -o1.y), lo, hi)).rgb * 0.16;
+
+        let frost = wash * 0.80 + mid_frost * 0.20;
+
+        // Album-tinted deep smoked obsidian frosted glass base:
+        // subtly infuses the album's atmosphere palette diagonally while preserving high text contrast!
+        let local_uv = clamp(rel / max(rect.zw * 2.0, vec2<f32>(1.0)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        let diag = clamp(local_uv.x * 0.6 + local_uv.y * 0.4, 0.0, 1.0);
+        let atmo_tint_srgb = mix(comp.bg_col0.rgb, comp.bg_col2.rgb, diag);
+        let atmo_tint_lin = rec709_to_rec2020(pow(max(atmo_tint_srgb, vec3<f32>(0.0)), vec3<f32>(2.2)));
+        let base_obsidian = rec709_to_rec2020(vec3<f32>(0.009, 0.011, 0.016));
+        let dark_glass = base_obsidian + atmo_tint_lin * 0.018;
+
+        // Softly compress bright 3D spikes so blurred scene glow feels silky without washing out UI text
+        let calm_frost = frost / (vec3<f32>(1.0) + frost * 1.15);
+        let frosted_2020 = dark_glass + calm_frost * brightness * comp.glass_tuning.z;
+        out.color = mix(out.color, frosted_2020, mask * clamp(comp.glass_tuning.y, 0.35, 0.99));
+
+        // Clean, uniform 1px architectural hairline glass border
+        let rim = smoothstep(1.3, 0.0, abs(d)) * alpha;
+        out.rim += vec3<f32>(1.0) * rim * comp.glass_tuning.w;
+    }
+    return out;
+}
 
 // Exact HDR Rec.2020 AgX curve (Inset -> Hyperbolic Shoulder -> Punchy Look -> Inverse Outset)
 fn agx_hdr_rec2020(x: vec3<f32>, peak: f32, shoulder_start: f32, exponent: f32, sat: f32) -> vec3<f32> {
@@ -415,35 +528,111 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     let bloom_2020 = textureSample(bloom_tex, comp_sampler, in.uv).rgb;
 
     let horizon_band = exp(-pow((in.uv.y - 0.48) * 3.8, 2.0));
-    let output_mode = comp_params.z;
-    let agx_sat = comp_params.w;
+    let output_mode = comp.params.z;
+    let agx_sat = comp.params.w;
 
-    // Keep dark sky genuinely pitch-black in HDR (prevents lifted grey floor on HDR/OLED displays!)
+    // Calm Atmosphere-Color Sky Canopy (ZERO audio flicker! Pure geological slow drift)
+    // Uses the album cover's deep atmosphere/shadow tones so the vivid subject color stays
+    // exclusively on the 3D photon wave & lasers for crisp figure-ground separation!
+    let t = comp.drawer_style.z;
+    let showcase = comp.bg_col0.w;
+
+    let c0_lin = rec709_to_rec2020(pow(max(comp.bg_col0.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)));
+    let c1_lin = rec709_to_rec2020(pow(max(comp.bg_col1.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)));
+    let c2_lin = rec709_to_rec2020(pow(max(comp.bg_col2.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)));
+
+    let p0 = vec2<f32>(0.22 + 0.06 * sin(t * 0.045), 0.24 + 0.05 * cos(t * 0.038));
+    let p1 = vec2<f32>(0.50 + 0.07 * cos(t * 0.032 + 0.7), 0.20 + 0.04 * sin(t * 0.048));
+    let p2 = vec2<f32>(0.78 + 0.06 * sin(t * 0.041 + 2.1), 0.30 + 0.05 * cos(t * 0.035 + 1.3));
+
+    let asp = vec2<f32>(1.35, 1.0);
+    let w0 = exp(-dot((in.uv - p0) * asp, (in.uv - p0) * asp) * 4.0);
+    let w1 = exp(-dot((in.uv - p1) * asp, (in.uv - p1) * asp) * 4.4);
+    let w2 = exp(-dot((in.uv - p2) * asp, (in.uv - p2) * asp) * 4.2);
+
+    // Concentrated in the upper velvet sky, fading gracefully before the mirror floor
+    let sky_envelope = smoothstep(0.76, 0.16, in.uv.y);
+    let user_sky_gain = max(comp.bg_col1.w, 0.0);
+    let sky_base_gain = select(user_sky_gain * 1.8, user_sky_gain, output_mode > 0.5);
+    let sky_mod = (1.0 + 1.10 * showcase) * sky_base_gain;
+
+    // Album Color-Infusion Radial Wave (when switching tracks/albums, a gossamer chromatic wavefront
+    // expands from the album cover across the velvet sky & horizon, pouring the new palette into the stage!)
+    var ripple_sky_mask = 1.0;
+    var ripple_ring_2020 = vec3<f32>(0.0);
+    let rip_str = comp.ripple.w;
+    if (rip_str > 0.002) {
+        let rip_prog = comp.ripple.z;
+        let scr = max(comp.dock_style.zw, vec2<f32>(1.0));
+        let uv_asp = vec2<f32>(scr.x / scr.y, 1.0);
+        let d_rip = length((in.uv - comp.ripple.xy) * uv_asp);
+        let front_r = rip_prog * 2.15;
+        // Gently reveal the new sky canopy behind the expanding wave
+        ripple_sky_mask = mix(1.0, smoothstep(front_r + 0.18, front_r - 0.14, d_rip), rip_str * 0.72);
+        // Delicate chromatic gossamer wavefront ring interacting with the sky & horizon
+        let ring = exp(-pow((d_rip - front_r) * 9.5, 2.0)) * (1.0 - rip_prog) * rip_str;
+        let ring_gain = select(0.11, 0.055, output_mode > 0.5);
+        let ring_tint = mix(c0_lin, c2_lin, clamp(in.uv.x, 0.0, 1.0)) * 0.65 + c1_lin * 0.55;
+        ripple_ring_2020 = ring_tint * ring * ring_gain * (0.45 + 0.55 * sky_envelope);
+    }
+
+    let nebula_2020 = (c0_lin * w0 + c1_lin * w1 + c2_lin * w2) * sky_envelope * sky_mod * ripple_sky_mask;
+
+    // Subtle deep indigo horizon breath + album color-infusion wavefront
     let sky_scale = select(1.0, 0.12, output_mode > 0.5);
-    let sky_bg = rec709_to_rec2020(vec3<f32>(0.0004, 0.0014, 0.0046)) * horizon_band * sky_scale;
+    let sky_bg = rec709_to_rec2020(vec3<f32>(0.0004, 0.0014, 0.0046)) * horizon_band * sky_scale
+        + nebula_2020
+        + ripple_ring_2020;
 
-    let hdr_2020 = (scene_2020 + sky_bg + bloom_2020 * comp_params.x * 0.52) * comp_params.y;
+    let hdr_2020 = (scene_2020 + sky_bg + bloom_2020 * comp.params.x * 0.52) * comp.params.y;
 
     let centered = in.uv - vec2<f32>(0.5, 0.5);
     let vig = clamp(1.0 - dot(centered, centered) * 0.24, 0.76, 1.0);
+
+    // Dual GPU SDF Frosted Glass Backdrops (clean smoked frosted glass, zero distortion):
+    // 1) Floating bottom player capsule  2) Floating consolidated right-side Control/Queue drawer
+    let screen_px = comp.dock_style.zw;
+    let g1 = eval_frosted_glass(
+        in.uv,
+        screen_px,
+        comp.dock_rect,
+        comp.dock_style.x,
+        comp.dock_style.y,
+        comp.params.y,
+        hdr_2020,
+        vec3<f32>(0.0),
+        1.0,
+    );
+    let g2 = eval_frosted_glass(
+        in.uv,
+        screen_px,
+        comp.drawer_rect,
+        comp.drawer_style.x,
+        comp.drawer_style.y,
+        comp.params.y,
+        g1.color,
+        g1.rim,
+        g1.shadow,
+    );
+    let base_hdr = g2.color;
+    let glass_rim_add = g2.rim;
+    let glass_shadow = g2.shadow;
 
     let ui = textureSample(ui_overlay_tex, comp_sampler, in.uv);
 
     if (output_mode > 0.5) {
         // True Native HDR on Rgba16Float scRGB Linear (KWin Wayland):
-        let grounded = max(hdr_2020 - vec3<f32>(0.0015), vec3<f32>(0.0));
-        let mapped_2020 = agx_hdr_rec2020(grounded, 4.5, 0.85, 1.24, agx_sat) * vig;
-        let scrgb_hdr = gamut_map_2020_to_scrgb_hdr(mapped_2020) * 1.65;
-        // Composite sRGB-decoded egui UI at comfortable 160-nit SDR paper white (2.0 * 80 nits)
-        // with premultiplied alpha so dark glass panels stay true deep dark glass in HDR!
-        let ui_hdr = ui.rgb * 2.0;
+        let grounded = max(base_hdr - vec3<f32>(0.0015), vec3<f32>(0.0));
+        let mapped_2020 = agx_hdr_rec2020(grounded, 4.5, 0.85, 1.24, agx_sat) * vig * glass_shadow;
+        let scrgb_hdr = gamut_map_2020_to_scrgb_hdr(mapped_2020) * 1.65 + glass_rim_add * 1.4;
+        let ui_hdr = ui.rgb * max(comp.bg_col2.w, 0.5);
         let final_hdr = ui_hdr + scrgb_hdr * (1.0 - ui.a);
         return vec4<f32>(final_hdr, 1.0);
     }
 
     // SDR Output on Rgba8UnormSrgb swapchain:
-    let mapped_2020 = agx_hdr_rec2020(hdr_2020, 1.04, 0.70, 1.15, agx_sat);
-    let sdr_709 = gamut_map_2020_to_709(mapped_2020) * vig;
+    let mapped_2020 = agx_hdr_rec2020(base_hdr, 1.04, 0.70, 1.15, agx_sat);
+    let sdr_709 = gamut_map_2020_to_709(mapped_2020) * vig * glass_shadow + glass_rim_add;
     let final_sdr = ui.rgb + sdr_709 * (1.0 - ui.a);
     return vec4<f32>(final_sdr, 1.0);
 }

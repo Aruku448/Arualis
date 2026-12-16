@@ -4,7 +4,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::dsp::{AudioFrameMetrics, BeatDetector, PrismatonConfig, PrismatonDsp, SpectrumBridge};
+use crate::dsp::{
+    AudioFrameMetrics, BeatDetector, CenterVocalDetector, PrismatonConfig, PrismatonDsp,
+    SpectrumBridge,
+};
+#[cfg(feature = "onnx-align")]
+use super::onnx_align::StreamAudioRecorder;
 
 /// Captures live system audio output via PipeWire / PulseAudio (`parec` monitor sink)
 /// at the DAC's **native sample rate** (e.g., 192 kHz on Steinberg UR12, or 48/96 kHz!)
@@ -20,6 +25,7 @@ impl SystemLoopbackCapture {
         bridge: Arc<SpectrumBridge>,
         dsp_config: Arc<Mutex<PrismatonConfig>>,
         track_epoch: Arc<AtomicU64>,
+        #[cfg(feature = "onnx-align")] stream_recorder: Arc<Mutex<StreamAudioRecorder>>,
     ) -> Result<Self, String> {
         let (sink_name, native_rate) = detect_pipewire_default_sink();
         let monitor_dev = format!("{sink_name}.monitor");
@@ -55,6 +61,8 @@ impl SystemLoopbackCapture {
                     dsp_config,
                     track_epoch,
                     stop_clone,
+                    #[cfg(feature = "onnx-align")]
+                    stream_recorder,
                 );
             })
             .map_err(|e| format!("Failed to spawn loopback thread: {e}"))?;
@@ -89,11 +97,13 @@ fn run_capture_loop(
     dsp_config: Arc<Mutex<PrismatonConfig>>,
     track_epoch: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
+    #[cfg(feature = "onnx-align")] stream_recorder: Arc<Mutex<StreamAudioRecorder>>,
 ) {
     let sr_f = sample_rate as f32;
     let init_cfg = *dsp_config.lock().unwrap_or_else(|e| e.into_inner());
     let mut dsp = PrismatonDsp::new(sr_f, init_cfg);
     let mut beat = BeatDetector::new();
+    let mut vocal_det = CenterVocalDetector::new(sr_f);
     let mut seen_epoch = track_epoch.load(Ordering::Relaxed);
 
     // Maintain ~10.67 ms DSP publish cadence regardless of 48 / 96 / 192 kHz!
@@ -101,6 +111,10 @@ fn run_capture_loop(
     let block_bytes = block_frames * 2 * 4; // stereo f32le
     let mut raw_buf = vec![0u8; block_bytes];
     let mut mono = vec![0.0_f32; block_frames];
+    #[cfg(feature = "onnx-align")]
+    let dec_stride = (sample_rate / 16_000).max(1) as usize;
+    #[cfg(feature = "onnx-align")]
+    let mut rec_chunk_16k = Vec::with_capacity(block_frames / dec_stride + 2);
     let block_dt = block_frames as f64 / sample_rate as f64;
     let dt_f = block_dt as f32;
 
@@ -119,6 +133,7 @@ fn run_capture_loop(
         if cur_epoch != seen_epoch {
             seen_epoch = cur_epoch;
             beat.reset();
+            vocal_det.reset();
             agc_env = 0.14;
         }
         if let Ok(cfg) = dsp_config.try_lock() {
@@ -126,14 +141,32 @@ fn run_capture_loop(
         }
 
         let mut raw_sum_sq = 0.0_f32;
+        #[cfg(feature = "onnx-align")]
+        rec_chunk_16k.clear();
         for (i, frame) in raw_buf.chunks_exact(8).enumerate() {
             let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
             let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+            vocal_det.feed_stereo(l, r);
             let m = 0.5 * (l + r);
             let safe_m = if m.is_finite() { m } else { 0.0 };
             mono[i] = safe_m;
             raw_sum_sq += safe_m * safe_m;
+            #[cfg(feature = "onnx-align")]
+            if i % dec_stride == 0 {
+                let s = if l.is_finite() && r.is_finite() {
+                    0.5 * (l - r)
+                } else {
+                    0.0
+                };
+                let boosted = safe_m * (safe_m.abs() / (safe_m.abs() + 0.6 * s.abs() + 1e-5));
+                rec_chunk_16k.push(boosted);
+            }
         }
+        #[cfg(feature = "onnx-align")]
+        if let Ok(mut rec) = stream_recorder.try_lock() {
+            rec.write_16k_chunk(&rec_chunk_16k);
+        }
+        let (vocal_presence, vocal_onset) = vocal_det.finish_block(dt_f);
         let raw_rms = (raw_sum_sq / block_frames as f32).sqrt();
 
         // Update slow AGC envelope only above -58 dBFS noise gate
@@ -180,6 +213,8 @@ fn run_capture_loop(
             beat_counter,
             beat_strength,
             estimated_bpm,
+            vocal_presence,
+            vocal_onset,
             sample_rate: sr_f,
         };
         bridge.publish(&metrics);
@@ -189,7 +224,9 @@ fn run_capture_loop(
     let _ = child.wait();
 }
 
-/// Detect PipeWire/PulseAudio default sink name & native sample rate (e.g. 192000 Hz).
+/// Detect PipeWire/PulseAudio default sink name & its ACTUAL current running sample rate
+/// (e.g. 44100/48000/192000 Hz) so attaching/detaching `parec` NEVER forces PipeWire to
+/// re-clock the USB DAC hardware PLL and cause brief system audio silence on exit!
 fn detect_pipewire_default_sink() -> (String, u32) {
     let sink = Command::new("pactl")
         .arg("get-default-sink")
@@ -205,14 +242,15 @@ fn detect_pipewire_default_sink() -> (String, u32) {
         })
         .unwrap_or_else(|| "@DEFAULT_SINK@".to_string());
 
-    let rate = Command::new("pactl")
-        .arg("info")
+    // First prefer the default sink's ACTUAL running rate from `pactl list sinks short`
+    let live_sink_rate = Command::new("pactl")
+        .args(["list", "sinks", "short"])
         .output()
         .ok()
         .and_then(|o| {
             let txt = String::from_utf8_lossy(&o.stdout);
             for line in txt.lines() {
-                if line.contains("Default Sample Specification:") {
+                if line.contains(&sink) {
                     for tok in line.split_whitespace() {
                         if let Some(hz_s) = tok.strip_suffix("Hz") {
                             if let Ok(hz) = hz_s.parse::<u32>() {
@@ -223,8 +261,30 @@ fn detect_pipewire_default_sink() -> (String, u32) {
                 }
             }
             None
-        })
-        .unwrap_or(48_000);
+        });
+
+    let rate = live_sink_rate.unwrap_or_else(|| {
+        Command::new("pactl")
+            .arg("info")
+            .output()
+            .ok()
+            .and_then(|o| {
+                let txt = String::from_utf8_lossy(&o.stdout);
+                for line in txt.lines() {
+                    if line.contains("Default Sample Specification:") {
+                        for tok in line.split_whitespace() {
+                            if let Some(hz_s) = tok.strip_suffix("Hz") {
+                                if let Ok(hz) = hz_s.parse::<u32>() {
+                                    return Some(hz.clamp(44_100, 384_000));
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .unwrap_or(48_000)
+    });
 
     (sink, rate)
 }

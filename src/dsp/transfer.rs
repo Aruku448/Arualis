@@ -19,6 +19,10 @@ pub struct AudioFrameMetrics {
     pub beat_strength: f32,
     /// Real-time estimated tempo in BPM (median-filtered inter-onset interval, folded to 70..175 BPM).
     pub estimated_bpm: f32,
+    /// Stereo Mid/Side center-panned vocal presence (`0.0` = breath/instrumental, `1.0` = active lead vocal).
+    pub vocal_presence: f32,
+    /// Sharp positive center-vocal syllable attack transient (`0.0..1.0`).
+    pub vocal_onset: f32,
     pub sample_rate: f32,
 }
 
@@ -35,6 +39,8 @@ impl Default for AudioFrameMetrics {
             beat_counter: 0,
             beat_strength: 0.0,
             estimated_bpm: 120.0,
+            vocal_presence: 0.0,
+            vocal_onset: 0.0,
             sample_rate: CANONICAL_SAMPLE_RATE,
         }
     }
@@ -396,6 +402,135 @@ impl Default for BeatDetector {
     }
 }
 
+/// Real-time Stereo Mid/Side (M/S) Center-Channel Vocal Activity Detector (`O(1)` per sample).
+///
+/// Exploits the studio mixing invariant that lead vocals sit dead-center (`M = (L+R)/2`) in the
+/// `300 Hz – 3200 Hz` formant band while guitars, keys, pads, and reverb spread across `S = (L-R)/2`.
+/// Computes center-excess energy `max(0, |M_bp| - |S_bp|)` weighted by M/S prominence `M / (M + S)`,
+/// cleanly separating mid-line breaths and instrumental tails from active singing at any sample rate!
+pub struct CenterVocalDetector {
+    hp_alpha: f32,
+    lp_alpha: f32,
+    hp_m: f32,
+    prev_m: f32,
+    lp_m: f32,
+    hp_s: f32,
+    prev_s: f32,
+    lp_s: f32,
+    sum_m2: f32,
+    sum_s2: f32,
+    sum_c2: f32,
+    block_n: u32,
+    env_fast: f32,
+    prev_fast: f32,
+    env_slow: f32,
+}
+
+impl CenterVocalDetector {
+    pub fn new(sample_rate: f32) -> Self {
+        let mut d = Self {
+            hp_alpha: 0.9,
+            lp_alpha: 0.3,
+            hp_m: 0.0,
+            prev_m: 0.0,
+            lp_m: 0.0,
+            hp_s: 0.0,
+            prev_s: 0.0,
+            lp_s: 0.0,
+            sum_m2: 0.0,
+            sum_s2: 0.0,
+            sum_c2: 0.0,
+            block_n: 0,
+            env_fast: 0.0,
+            prev_fast: 0.0,
+            env_slow: 0.015,
+        };
+        d.set_sample_rate(sample_rate);
+        d
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let sr = sample_rate.max(8_000.0);
+        // Sample-rate-invariant 1-pole bandpass: 300 Hz high-pass -> 3200 Hz low-pass
+        self.hp_alpha = (-2.0 * std::f32::consts::PI * 300.0 / sr).exp();
+        self.lp_alpha = 1.0 - (-2.0 * std::f32::consts::PI * 3200.0 / sr).exp();
+    }
+
+    pub fn reset(&mut self) {
+        self.hp_m = 0.0;
+        self.prev_m = 0.0;
+        self.lp_m = 0.0;
+        self.hp_s = 0.0;
+        self.prev_s = 0.0;
+        self.lp_s = 0.0;
+        self.sum_m2 = 0.0;
+        self.sum_s2 = 0.0;
+        self.sum_c2 = 0.0;
+        self.block_n = 0;
+        self.env_fast = 0.0;
+        self.prev_fast = 0.0;
+        self.env_slow = 0.015;
+    }
+
+    #[inline]
+    pub fn feed_stereo(&mut self, l: f32, r: f32) {
+        let sl = if l.is_finite() { l } else { 0.0 };
+        let sr = if r.is_finite() { r } else { 0.0 };
+        let m = 0.5 * (sl + sr);
+        let s = 0.5 * (sl - sr);
+
+        self.hp_m = self.hp_alpha * (self.hp_m + m - self.prev_m);
+        self.prev_m = m;
+        self.lp_m += self.lp_alpha * (self.hp_m - self.lp_m);
+
+        self.hp_s = self.hp_alpha * (self.hp_s + s - self.prev_s);
+        self.prev_s = s;
+        self.lp_s += self.lp_alpha * (self.hp_s - self.lp_s);
+
+        let am = self.lp_m.abs();
+        let as_ = self.lp_s.abs();
+        let c = (am - as_).max(0.0);
+
+        self.sum_m2 += am * am;
+        self.sum_s2 += as_ * as_;
+        self.sum_c2 += c * c;
+        self.block_n += 1;
+    }
+
+    /// Finish the current audio block (`dt_sec`) and return `(vocal_presence, vocal_onset)` in `0..1`.
+    pub fn finish_block(&mut self, dt_sec: f32) -> (f32, f32) {
+        let n = self.block_n.max(1) as f32;
+        let m_rms = (self.sum_m2 / n).sqrt();
+        let s_rms = (self.sum_s2 / n).sqrt();
+        let c_rms = (self.sum_c2 / n).sqrt();
+        self.sum_m2 = 0.0;
+        self.sum_s2 = 0.0;
+        self.sum_c2 = 0.0;
+        self.block_n = 0;
+
+        let prominence = m_rms / (m_rms + s_rms + 1e-6);
+        let raw_vocal = c_rms * prominence * prominence;
+
+        let dt = dt_sec.clamp(1e-4, 0.2);
+        let a_fast = 1.0 - (-dt / 0.055).exp();
+        self.prev_fast = self.env_fast;
+        self.env_fast += (raw_vocal - self.env_fast) * a_fast;
+
+        if raw_vocal > 1.5e-4 {
+            let tau = if raw_vocal > self.env_slow { 1.8 } else { 4.8 };
+            let a_slow = 1.0 - (-dt / tau).exp();
+            self.env_slow += (raw_vocal - self.env_slow) * a_slow;
+        }
+
+        let ref_v = self.env_slow.max(4e-4);
+        let ratio = self.env_fast / ref_v;
+        // Map ratio [0.35 .. 1.20] -> vocal_presence [0.0 .. 1.0]
+        let presence = ((ratio - 0.35) / 0.85).clamp(0.0, 1.0);
+        let onset = (((self.env_fast - self.prev_fast) / ref_v) * 4.0).clamp(0.0, 1.0);
+        (presence, onset)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +571,39 @@ mod tests {
             (max_after_lock - min_after_lock) < 1.2,
             "BPM fluctuated too much after lock: {min_after_lock}..{max_after_lock}"
         );
+    }
+
+    #[test]
+    fn test_center_vocal_separates_voice_from_stereo_accompaniment() {
+        let sr = 48_000.0_f32;
+        let mut det = CenterVocalDetector::new(sr);
+        let block = 512usize;
+        let dt = block as f32 / sr;
+
+        // 1. Active center vocal (1000 Hz dead-center) + wide stereo guitar (700 Hz anti-phase)
+        let mut p_sing = 0.0_f32;
+        for b in 0..80 {
+            for i in 0..block {
+                let t = (b * block + i) as f32 / sr;
+                let voice = 0.35 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+                let guitar = 0.25 * (2.0 * std::f32::consts::PI * 700.0 * t).sin();
+                det.feed_stereo(voice + guitar, voice - guitar);
+            }
+            p_sing = det.finish_block(dt).0;
+        }
+
+        // 2. Singer pauses to breathe: wide stereo guitar keeps playing at full volume!
+        let mut p_breath = 1.0_f32;
+        for b in 80..120 {
+            for i in 0..block {
+                let t = (b * block + i) as f32 / sr;
+                let guitar = 0.25 * (2.0 * std::f32::consts::PI * 700.0 * t).sin();
+                det.feed_stereo(guitar, -guitar);
+            }
+            p_breath = det.finish_block(dt).0;
+        }
+
+        assert!(p_sing > 0.65, "Expected high vocal presence while singing, got {p_sing}");
+        assert!(p_breath < 0.10, "Expected near-zero vocal presence during stereo breath, got {p_breath}");
     }
 }

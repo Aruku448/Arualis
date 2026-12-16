@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use glam::Vec3;
@@ -51,14 +52,14 @@ impl CoverVisualMood {
 pub struct CoverAtmosphere {
     /// 3 harmonious color stops `[left/shadow, center/primary base, right/highlight]`.
     pub stops: [[f32; 3]; 3],
-    /// 64×64 area-averaged RGB cover grid for silky rotational color compensation.
-    pub scan_grid: Vec<[f32; 3]>,
+    /// 64×64 area-averaged RGB cover grid for silky rotational color compensation (Arc: zero-copy @ 180Hz).
+    pub scan_grid: Arc<Vec<[f32; 3]>>,
     /// Subtle deep linear night-sky background tint matching the cover's mood.
     pub bg_rgba: [f64; 4],
     /// Visual psychology mood extracted from the cover for camera choreography.
     pub mood: CoverVisualMood,
-    /// Decoded 64×64 RGBA8 cover thumbnail for displaying in the Glass Dock.
-    pub thumb_rgba: Option<(usize, usize, Vec<u8>)>,
+    /// Decoded 512×512 RGBA8 cover artwork for Glass Dock & Sky Showcase (Arc: zero-copy @ 180Hz).
+    pub thumb_rgba: Option<(usize, usize, Arc<Vec<u8>>)>,
 }
 
 impl Default for CoverAtmosphere {
@@ -66,7 +67,7 @@ impl Default for CoverAtmosphere {
         let base = [1.00, 0.72, 0.18];
         Self {
             stops: [[0.85, 0.42, 0.08], base, [1.00, 0.95, 0.70]],
-            scan_grid: vec![base; SCAN_GRID_W * SCAN_GRID_H],
+            scan_grid: Arc::new(vec![base; SCAN_GRID_W * SCAN_GRID_H]),
             bg_rgba: [0.0008, 0.0005, 0.0002, 1.0],
             mood: CoverVisualMood::default(),
             thumb_rgba: None,
@@ -100,14 +101,69 @@ pub fn fetch_and_extract_cover(art_url: &str) -> Result<CoverAtmosphere, String>
     extract_atmosphere_from_bytes(&bytes)
 }
 
+#[derive(serde::Deserialize)]
+struct ItunesSearchResp {
+    results: Vec<ItunesItem>,
+}
+
+#[derive(serde::Deserialize)]
+struct ItunesItem {
+    #[serde(rename = "artworkUrl100")]
+    artwork_url_100: Option<String>,
+}
+
+/// Asynchronously look up high-res album artwork online via Apple iTunes Search API
+/// (free, zero API key, covers CN/JP/EN releases) for local tracks lacking embedded art.
+pub fn fetch_online_cover(title: &str, artist: &str, album: &str) -> Result<CoverAtmosphere, String> {
+    let query = [artist.trim(), title.trim(), album.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if query.is_empty() {
+        return Err("empty search query".to_string());
+    }
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build()
+        .new_agent();
+    let mut resp = agent
+        .get("https://itunes.apple.com/search")
+        .header("User-Agent", "PrismatonVisualizer/0.1")
+        .query("term", &query)
+        .query("entity", "song")
+        .query("limit", "3")
+        .call()
+        .map_err(|e| format!("itunes search: {e}"))?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("itunes body: {e}"))?;
+    let parsed: ItunesSearchResp =
+        serde_json::from_str(&body).map_err(|e| format!("itunes json: {e}"))?;
+
+    for item in parsed.results {
+        if let Some(url100) = item.artwork_url_100 {
+            let hi_res = url100.replace("100x100bb", "600x600bb");
+            if let Ok(atmo) = fetch_and_extract_cover(&hi_res) {
+                return Ok(atmo);
+            }
+        }
+    }
+    Err("no online cover match".to_string())
+}
+
 /// Perceptual chroma-weighted 36-bin hue-histogram dominant color extractor.
 /// Guarantees 3 luminous, hue-separated stops tailored for HDR additive 3D rendering.
 pub fn extract_atmosphere_from_bytes(bytes: &[u8]) -> Result<CoverAtmosphere, String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("decode cover image: {e}"))?;
 
-    // Thumbnail for Glass Dock (64×64 crisp RGBA8)
-    let thumb = img.resize_exact(64, 64, FilterType::Triangle).to_rgba8();
-    let thumb_rgba = Some((64usize, 64usize, thumb.into_raw()));
+    // High-resolution crisp 512×512 cover artwork (center-cropped square, Lanczos3)
+    // so both the 48px dock icon and the 260px+ sky gallery sleeve render Retina-sharp!
+    let thumb = img.resize_to_fill(512, 512, FilterType::Lanczos3).to_rgba8();
+    let thumb_rgba = Some((512usize, 512usize, Arc::new(thumb.into_raw())));
 
     // Downscale to 48×48 for fast perceptual focal-accent & salience detection
     let small = img.resize_exact(48, 48, FilterType::Triangle).to_rgb8();
@@ -179,7 +235,7 @@ pub fn extract_atmosphere_from_bytes(bytes: &[u8]) -> Result<CoverAtmosphere, St
 
     if total_salience < 1e-4 {
         let mono_base = [0.75, 0.86, 0.98];
-        let scan_grid = build_scan_grid(&scan_img, Vec3::from_array(mono_base));
+        let scan_grid = Arc::new(build_scan_grid(&scan_img, Vec3::from_array(mono_base)));
         return Ok(CoverAtmosphere {
             stops: [
                 [0.42, 0.56, 0.78],
@@ -284,7 +340,7 @@ pub fn extract_atmosphere_from_bytes(bytes: &[u8]) -> Result<CoverAtmosphere, St
         1.0,
     ];
 
-    let scan_grid = build_scan_grid(&scan_img, primary);
+    let scan_grid = Arc::new(build_scan_grid(&scan_img, primary));
     let mood = extract_visual_mood(&small);
 
     Ok(CoverAtmosphere {

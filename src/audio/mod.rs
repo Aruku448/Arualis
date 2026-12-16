@@ -2,13 +2,14 @@ pub mod decoder;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 
 use crate::dsp::{
-    AudioFrameMetrics, BeatDetector, PrismatonConfig, PrismatonDsp, SpectrumBridge,
-    CANONICAL_SAMPLE_RATE,
+    AudioFrameMetrics, BeatDetector, CenterVocalDetector, PrismatonConfig, PrismatonDsp,
+    SpectrumBridge, CANONICAL_SAMPLE_RATE,
 };
 pub use decoder::{load_audio_file, DecodedTrack};
 
@@ -21,6 +22,7 @@ pub enum LoopMode {
 }
 
 impl LoopMode {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::NoneLoop => "No Loop",
@@ -47,6 +49,7 @@ pub struct SharedAudioControl {
     pub playlist: Vec<Arc<DecodedTrack>>,
     pub current_track: usize,
     pub playhead_sample: usize,
+    pub playhead_updated_at: Instant,
     pub pending_seek: Option<usize>,
     pub track_changed: bool,
 }
@@ -61,6 +64,7 @@ impl Default for SharedAudioControl {
             playlist: Vec::new(),
             current_track: 0,
             playhead_sample: 0,
+            playhead_updated_at: Instant::now(),
             pending_seek: None,
             track_changed: false,
         }
@@ -72,32 +76,40 @@ impl Default for SharedAudioControl {
 pub struct AudioEngine {
     pub bridge: Arc<SpectrumBridge>,
     pub control: Arc<Mutex<SharedAudioControl>>,
-    _stream: Option<Stream>,
+    stream: Mutex<Option<Stream>>,
     pub error_message: Option<String>,
 }
 
 impl AudioEngine {
+    /// Creates the audio engine WITHOUT eagerly opening a `cpal` playback stream,
+    /// so Streaming Loopback mode never forces PipeWire/USB DAC sample-rate re-clocking
+    /// or wastes idle CPU playing silence!
     pub fn new() -> Self {
         let bridge = Arc::new(SpectrumBridge::new());
         let control = Arc::new(Mutex::new(SharedAudioControl::default()));
+        Self {
+            bridge,
+            control,
+            stream: Mutex::new(None),
+            error_message: None,
+        }
+    }
 
-        match Self::start_cpal_stream(Arc::clone(&bridge), Arc::clone(&control)) {
-            Ok(stream) => Self {
-                bridge,
-                control,
-                _stream: Some(stream),
-                error_message: None,
-            },
-            Err(err) => {
-                log::warn!("Audio output unavailable ({err}); running in silent fallback.");
-                Self {
-                    bridge,
-                    control,
-                    _stream: None,
-                    error_message: Some(err),
-                }
+    /// Lazily open the `cpal` output stream only when playing local audio files.
+    pub fn ensure_output_stream(&self) {
+        let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            match Self::start_cpal_stream(Arc::clone(&self.bridge), Arc::clone(&self.control)) {
+                Ok(stream) => *guard = Some(stream),
+                Err(err) => log::warn!("Audio output unavailable ({err}); running in silent fallback."),
             }
         }
+    }
+
+    /// Release the `cpal` output stream when switching to Streaming Loopback mode.
+    pub fn release_output_stream(&self) {
+        let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
     }
 
     /// Poison-safe lock helper for shared audio playback & DSP configuration.
@@ -107,6 +119,7 @@ impl AudioEngine {
     }
 
     pub fn load_file(&self, path: &Path) -> Result<(String, u32), String> {
+        self.ensure_output_stream();
         let track = Arc::new(load_audio_file(path)?);
         let title = track.title.clone();
         let sr = track.sample_rate;
@@ -114,6 +127,7 @@ impl AudioEngine {
         ctrl.playlist.push(track);
         ctrl.current_track = ctrl.playlist.len() - 1;
         ctrl.playhead_sample = 0;
+        ctrl.playhead_updated_at = Instant::now();
         ctrl.pending_seek = Some(0);
         ctrl.playing = true;
         ctrl.track_changed = true;
@@ -192,6 +206,7 @@ struct AudioCallbackProcessor {
     control: Arc<Mutex<SharedAudioControl>>,
     dsp: PrismatonDsp,
     beat: BeatDetector,
+    vocal_det: CenterVocalDetector,
     resample_phase: f64,
     prev_src: [f32; 2],
     curr_src: [f32; 2],
@@ -217,6 +232,7 @@ impl AudioCallbackProcessor {
             control,
             dsp: PrismatonDsp::new(CANONICAL_SAMPLE_RATE, PrismatonConfig::default()),
             beat: BeatDetector::new(),
+            vocal_det: CenterVocalDetector::new(CANONICAL_SAMPLE_RATE),
             resample_phase: 0.0,
             prev_src: [0.0, 0.0],
             curr_src: [0.0, 0.0],
@@ -235,6 +251,7 @@ impl AudioCallbackProcessor {
             self.src_rate = new_rate_f;
             self.dsp_block_size = ((new_rate_f / 48_000.0) * 512.0).round().max(128.0) as usize;
             self.dsp.set_sample_rate(new_rate_f as f32);
+            self.vocal_det.set_sample_rate(new_rate_f as f32);
             self.mono_block.clear();
         }
     }
@@ -252,11 +269,13 @@ impl AudioCallbackProcessor {
                 self.playhead = ctrl.playhead_sample;
                 self.dsp.reset();
                 self.beat.reset();
+                self.vocal_det.reset();
             }
             if let Some(seek) = ctrl.pending_seek.take() {
                 self.playhead = seek;
             }
             ctrl.playhead_sample = self.playhead;
+            ctrl.playhead_updated_at = Instant::now();
         }
 
         if let Some(track) = &self.current_track {
@@ -316,6 +335,7 @@ impl AudioCallbackProcessor {
             [0.0, 0.0]
         };
 
+        self.vocal_det.feed_stereo(stereo[0], stereo[1]);
         let mono = 0.5 * (stereo[0] + stereo[1]);
         self.mono_block.push(mono);
         if self.mono_block.len() >= self.dsp_block_size {
@@ -343,6 +363,7 @@ impl AudioCallbackProcessor {
         let spectrum_db = *self.dsp.spectrum_db();
         let (spectral_flux, bass_energy, beat_counter, beat_strength, estimated_bpm) =
             self.beat.update(&spectrum, block_dt);
+        let (vocal_presence, vocal_onset) = self.vocal_det.finish_block(block_dt as f32);
 
         let metrics = AudioFrameMetrics {
             spectrum,
@@ -355,6 +376,8 @@ impl AudioCallbackProcessor {
             beat_counter,
             beat_strength,
             estimated_bpm,
+            vocal_presence,
+            vocal_onset,
             sample_rate: self.src_rate as f32,
         };
         self.bridge.publish(&metrics);

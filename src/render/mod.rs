@@ -12,6 +12,44 @@ const UI_OVERLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSr
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct CompositeUniforms {
+    params: [f32; 4],
+    dock_rect: [f32; 4],
+    dock_style: [f32; 4],
+    drawer_rect: [f32; 4],
+    drawer_style: [f32; 4],
+    bg_col0: [f32; 4],
+    bg_col1: [f32; 4],
+    bg_col2: [f32; 4],
+    glass_tuning: [f32; 4],
+    /// Album color-infusion radial wave: `[origin_u, origin_v, radius_norm (0..1), strength (0..1)]`
+    ripple: [f32; 4],
+}
+
+/// Optional GPU-frosted liquid-glass capsule/card region reported by the HUD each frame (in logical points).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DockGlassSpec {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub half_w: f32,
+    pub half_h: f32,
+    pub corner_radius: f32,
+    pub alpha: f32,
+}
+
+/// Combined GPU HUD glass rects + ambient showcase boost + album color-infusion ripple.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HudGlassSpecs {
+    pub dock: DockGlassSpec,
+    pub drawer: DockGlassSpec,
+    /// `0.0..1.0` ambient album-aurora lift when paused / song finished / showcase visible.
+    pub showcase_boost: f32,
+    /// `[origin_u, origin_v, eased_progress (0..1), active_strength (0..1)]`
+    pub color_ripple: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct MipParams {
     texel_size: [f32; 2],
     threshold: f32,
@@ -35,6 +73,7 @@ pub struct Renderer {
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
     pub size: winit::dpi::PhysicalSize<u32>,
+    pending_size: Option<winit::dpi::PhysicalSize<u32>>,
 
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
@@ -110,15 +149,21 @@ impl Renderer {
         );
         let format = sdr_format;
 
+        // Prefer Mailbox (zero-tearing VSync without blocking Wayland/KWin resize!) over Fifo
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
@@ -410,6 +455,16 @@ impl Renderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -459,7 +514,18 @@ impl Renderer {
 
         let composite_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Composite Params"),
-            contents: bytemuck::cast_slice(&[1.0_f32, 1.05_f32, 0.0_f32, 0.0_f32]),
+            contents: bytemuck::bytes_of(&CompositeUniforms {
+                params: [1.0, 1.05, 0.0, 1.15],
+                dock_rect: [0.0; 4],
+                dock_style: [0.0; 4],
+                drawer_rect: [0.0; 4],
+                drawer_style: [0.0; 4],
+                bg_col0: [0.0; 4],
+                bg_col1: [0.0; 4],
+                bg_col2: [0.0; 4],
+                glass_tuning: [2.1, 0.92, 0.28, 0.09],
+                ripple: [0.5, 0.5, 1.0, 0.0],
+            }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -490,6 +556,7 @@ impl Renderer {
             queue,
             config,
             size,
+            pending_size: None,
             camera_buffer,
             camera_bind_group,
             grid_pipeline,
@@ -511,13 +578,24 @@ impl Renderer {
         }
     }
 
+    /// Coalesce rapid OS resize events (Wayland/KWin fires dozens per drag) so Vulkan swapchain
+    /// & 6-texture bloom pyramid only rebuild AT MOST ONCE per rendered frame!
     pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
+        if new_size.width == 0 || new_size.height == 0 {
+            return;
+        }
+        self.pending_size = Some(new_size);
+    }
+
+    /// Force-reconfigure on `SurfaceError::Lost | Outdated`.
+    pub fn force_reconfigure(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
         if new_size.width == 0 || new_size.height == 0 {
             return;
         }
         self.size = new_size;
         self.config.width = new_size.width;
         self.config.height = new_size.height;
+        self.pending_size = None;
         self.surface.configure(&self.device, &self.config);
         self.pyramid = create_bloom_pyramid(
             &self.device,
@@ -536,7 +614,24 @@ impl Renderer {
         egui_ctx: &egui::Context,
         full_output: egui::FullOutput,
         screen_descriptor: egui_wgpu::ScreenDescriptor,
+        hud_glass: HudGlassSpecs,
     ) -> Result<(), wgpu::SurfaceError> {
+        let mut need_configure = false;
+        let mut need_pyramid = false;
+
+        if let Some(new_size) = self.pending_size.take() {
+            if new_size.width > 0
+                && new_size.height > 0
+                && (new_size.width != self.config.width || new_size.height != self.config.height)
+            {
+                self.size = new_size;
+                self.config.width = new_size.width;
+                self.config.height = new_size.height;
+                need_configure = true;
+                need_pyramid = true;
+            }
+        }
+
         // Live swapchain reconfiguration when toggling between SDR (Rgba8UnormSrgb)
         // and Native HDR (Rgba16Float scRGB Linear) — both egui renderers stay alive so
         // font atlas & album cover textures are NEVER lost!
@@ -549,7 +644,22 @@ impl Renderer {
             } else {
                 self.sdr_format
             };
+            need_configure = true;
+        }
+
+        if need_configure {
             self.surface.configure(&self.device, &self.config);
+        }
+        if need_pyramid {
+            self.pyramid = create_bloom_pyramid(
+                &self.device,
+                self.config.width,
+                self.config.height,
+                &self.mip_bgl,
+                &self.composite_bgl,
+                &self.linear_sampler,
+                &self.composite_uniform,
+            );
         }
 
         let output = self.surface.get_current_texture()?;
@@ -563,14 +673,74 @@ impl Renderer {
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_u));
 
         let output_mode = if self.current_hdr_active { 1.0_f32 } else { 0.0_f32 };
-        let comp_vals = [
-            scene.effective_bloom(),
-            scene.config.brightness_gain,
-            output_mode,
-            scene.config.chroma_compensation,
-        ];
+        let ppp = full_output.pixels_per_point;
+        let _ = screen_descriptor;
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: ppp,
+        };
+        let (sky_stops, music_energy) = scene.ambient_sky_stops();
+        let dock_glass = hud_glass.dock;
+        let drawer_glass = hud_glass.drawer;
+        let comp_u = CompositeUniforms {
+            params: [
+                scene.effective_bloom(),
+                scene.config.brightness_gain,
+                output_mode,
+                scene.config.chroma_compensation,
+            ],
+            dock_rect: [
+                dock_glass.center_x * ppp,
+                dock_glass.center_y * ppp,
+                dock_glass.half_w * ppp,
+                dock_glass.half_h * ppp,
+            ],
+            dock_style: [
+                dock_glass.corner_radius * ppp,
+                dock_glass.alpha,
+                self.config.width.max(1) as f32,
+                self.config.height.max(1) as f32,
+            ],
+            drawer_rect: [
+                drawer_glass.center_x * ppp,
+                drawer_glass.center_y * ppp,
+                drawer_glass.half_w * ppp,
+                drawer_glass.half_h * ppp,
+            ],
+            drawer_style: [
+                drawer_glass.corner_radius * ppp,
+                drawer_glass.alpha,
+                scene.time,
+                music_energy,
+            ],
+            bg_col0: [
+                sky_stops[0][0],
+                sky_stops[0][1],
+                sky_stops[0][2],
+                hud_glass.showcase_boost.clamp(0.0, 1.0),
+            ],
+            bg_col1: [
+                sky_stops[1][0],
+                sky_stops[1][1],
+                sky_stops[1][2],
+                scene.config.sky_wash_gain,
+            ],
+            bg_col2: [
+                sky_stops[2][0],
+                sky_stops[2][1],
+                sky_stops[2][2],
+                scene.config.ui_hdr_gain,
+            ],
+            glass_tuning: [
+                scene.config.glass_blur_radius,
+                scene.config.glass_opacity,
+                scene.config.glass_frost_gain,
+                scene.config.glass_border_alpha,
+            ],
+            ripple: hud_glass.color_ripple,
+        };
         self.queue
-            .write_buffer(&self.composite_uniform, 0, bytemuck::cast_slice(&comp_vals));
+            .write_buffer(&self.composite_uniform, 0, bytemuck::bytes_of(&comp_u));
 
         let dot_count = scene.dots.len().min(MAX_DOTS);
         if dot_count > 0 {
@@ -852,6 +1022,10 @@ fn create_bloom_pyramid(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(&ui_overlay_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&mips[3]),
             },
         ],
     });

@@ -32,6 +32,13 @@ ureq = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+flate2 = "1"
+# Optional local ONNX Runtime CTC forced alignment (`--features onnx-align`, dynamic GPU + CPU fallback)
+ort = { version = "2.0.0-rc.10", optional = true, default-features = false, features = ["std", "load-dynamic", "rocm", "cuda", "directml"] }
+
+[features]
+default = []
+onnx-align = ["dep:ort"]
 
 [profile.release]
 opt-level = 3
