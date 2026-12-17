@@ -438,15 +438,15 @@ fn eval_frosted_glass(
         let hi = vec2<f32>(0.996);
 
         let oh = (vec2<f32>(3.0, 3.0) / max(screen_px, vec2<f32>(1.0))) * clamp(r_scale, 0.5, 4.5);
-        var scene_blur = textureSample(hdr_tex, comp_sampler, uv).rgb * 0.22;
-        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>( oh.x,  0.0), lo, hi)).rgb * 0.11;
-        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>(-oh.x,  0.0), lo, hi)).rgb * 0.11;
-        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>( 0.0,  oh.y), lo, hi)).rgb * 0.11;
-        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>( 0.0, -oh.y), lo, hi)).rgb * 0.11;
-        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>( oh.x,  oh.y), lo, hi)).rgb * 0.085;
-        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>(-oh.x,  oh.y), lo, hi)).rgb * 0.085;
-        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>( oh.x, -oh.y), lo, hi)).rgb * 0.085;
-        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>(-oh.x, -oh.y), lo, hi)).rgb * 0.085;
+        var scene_blur = textureSample(hdr_scene_tex, comp_sampler, uv).rgb * 0.22;
+        scene_blur += textureSample(hdr_scene_tex, comp_sampler, clamp(uv + vec2<f32>( oh.x,  0.0), lo, hi)).rgb * 0.11;
+        scene_blur += textureSample(hdr_scene_tex, comp_sampler, clamp(uv + vec2<f32>(-oh.x,  0.0), lo, hi)).rgb * 0.11;
+        scene_blur += textureSample(hdr_scene_tex, comp_sampler, clamp(uv + vec2<f32>( 0.0,  oh.y), lo, hi)).rgb * 0.11;
+        scene_blur += textureSample(hdr_scene_tex, comp_sampler, clamp(uv + vec2<f32>( 0.0, -oh.y), lo, hi)).rgb * 0.11;
+        scene_blur += textureSample(hdr_scene_tex, comp_sampler, clamp(uv + vec2<f32>( oh.x,  oh.y), lo, hi)).rgb * 0.085;
+        scene_blur += textureSample(hdr_scene_tex, comp_sampler, clamp(uv + vec2<f32>(-oh.x,  oh.y), lo, hi)).rgb * 0.085;
+        scene_blur += textureSample(hdr_scene_tex, comp_sampler, clamp(uv + vec2<f32>( oh.x, -oh.y), lo, hi)).rgb * 0.085;
+        scene_blur += textureSample(hdr_scene_tex, comp_sampler, clamp(uv + vec2<f32>(-oh.x, -oh.y), lo, hi)).rgb * 0.085;
 
         let ow = vec2<f32>(0.024, 0.038) * r_scale;
         var wide = textureSample(bloom_coarse_tex, comp_sampler, uv).rgb * 0.24;
