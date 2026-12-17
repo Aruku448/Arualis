@@ -18,6 +18,7 @@ static ACTIVITY_PTR: AtomicUsize = AtomicUsize::new(0);
 static INTERNAL_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static PICKED_FILES: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
 static MEDIA_SESSION: OnceLock<Mutex<Option<MprisTrackInfo>>> = OnceLock::new();
+static AUDIO_OUTPUT_DEVICE: OnceLock<Mutex<String>> = OnceLock::new();
 static NOTIFICATION_LISTENER_ENABLED: AtomicBool = AtomicBool::new(false);
 static RECORD_AUDIO_GRANTED: AtomicBool = AtomicBool::new(false);
 static READ_AUDIO_GRANTED: AtomicBool = AtomicBool::new(false);
@@ -63,6 +64,17 @@ fn picked_files_queue() -> &'static Mutex<VecDeque<PathBuf>> {
 
 fn media_session_slot() -> &'static Mutex<Option<MprisTrackInfo>> {
     MEDIA_SESSION.get_or_init(|| Mutex::new(None))
+}
+
+fn audio_device_slot() -> &'static Mutex<String> {
+    AUDIO_OUTPUT_DEVICE.get_or_init(|| Mutex::new("speaker".to_string()))
+}
+
+pub fn current_audio_device() -> String {
+    audio_device_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 pub fn set_android_env(vm_ptr: *mut c_void, activity_ptr: *mut c_void) {
@@ -471,6 +483,19 @@ pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnCaptureStateCha
         CAPTURE_SAMPLE_RATE.store(sample_rate as u32, Ordering::Relaxed);
     }
     notify_loopback_waiters();
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnAudioDeviceChanged<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    device_key: JString<'local>,
+) {
+    let key = jstring_to_rust(&mut env, device_key);
+    if !key.is_empty() {
+        let mut slot = audio_device_slot().lock().unwrap_or_else(|e| e.into_inner());
+        *slot = key;
+    }
 }
 
 #[no_mangle]

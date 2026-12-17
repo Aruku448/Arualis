@@ -31,6 +31,7 @@ pub enum SettingsPage {
     CameraLyrics,
     Appearance,
     DspEngine,
+    AudioSync,
     #[cfg(target_os = "android")]
     AndroidPrivacy,
 }
@@ -88,6 +89,12 @@ pub struct HudState {
     was_in_long_interlude: bool,
     last_pointer_pos: Option<Pos2>,
     pub last_interaction: Instant,
+    /// Current detected audio output device key (for per-device latency profiles).
+    pub active_audio_device: String,
+    /// Tap-to-Sync calibration samples in milliseconds.
+    pub cal_taps_ms: Vec<f32>,
+    pub cal_last_recorded_tick: u64,
+    pub cal_last_sample_ms: Option<f32>,
     #[cfg(target_os = "android")]
     loopback_enabled_at: Option<Instant>,
 }
@@ -161,6 +168,10 @@ impl Default for HudState {
             was_in_long_interlude: false,
             last_pointer_pos: None,
             last_interaction: Instant::now(),
+            active_audio_device: "default".to_string(),
+            cal_taps_ms: Vec::new(),
+            cal_last_recorded_tick: 0,
+            cal_last_sample_ms: None,
             #[cfg(target_os = "android")]
             loopback_enabled_at: None,
         }
@@ -524,6 +535,17 @@ pub fn draw_hud(
     if !screen.is_finite() || screen.width() < 2.0 || screen.height() < 2.0 {
         return;
     }
+
+    // Auto-stop the calibration metronome if the user leaves the AudioSync subpage or closes the drawer
+    if (!hud.drawer_open
+        || hud.drawer_tab != DrawerTab::Studio
+        || hud.settings_page != SettingsPage::AudioSync)
+        && audio.calibration_tick_info().0
+    {
+        audio.stop_calibration_metronome();
+        hud.cal_taps_ms.clear();
+        hud.cal_last_sample_ms = None;
+    }
     let is_streaming = streaming.loopback_active;
 
     let need_playlist = hud.drawer_open && hud.drawer_tab == DrawerTab::Queue;
@@ -686,7 +708,8 @@ pub fn draw_hud(
     //    - Long Interlude: if gap between lines >= max(16 beats, 14s), reveal showcase mid-bridge + gently drift cover color chord!
     //    - Outro: never interrupt an energetic instrumental outro; wait until music actually calms down or final 2s!
     //    - Paused: always showcase gracefully
-    let adj_pos = (cur_sec + scene.config.lyric_offset_sec as f64).max(0.0);
+    let audio_delay_sec = scene.config.audio_sync_delay_ms.clamp(0.0, 500.0) as f64 / 1000.0;
+    let adj_pos = (cur_sec - audio_delay_sec + scene.config.lyric_offset_sec as f64).max(0.0);
     let bpm = metrics.estimated_bpm.clamp(55.0, 200.0) as f64;
     let beat_sec = 60.0 / bpm;
 

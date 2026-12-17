@@ -26,5 +26,7 @@ object NativeBridge {
 
     external fun nativeOnCaptureStateChanged(running: Boolean, sampleRate: Int)
 
+    external fun nativeOnAudioDeviceChanged(deviceKey: String)
+
     external fun nativePushLoopbackPcm(samples: FloatArray, count: Int, sampleRate: Int)
 }

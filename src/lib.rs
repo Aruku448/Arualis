@@ -10,7 +10,7 @@ mod streaming;
 mod ui;
 mod visual;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,6 +23,7 @@ use winit::window::{Window, WindowId};
 
 use audio::AudioEngine;
 use config::AppConfig;
+use dsp::MetricsDelayLine;
 use render::Renderer;
 use streaming::{MprisCommand, StreamingHub};
 use ui::{draw_hud, install_system_fonts, switch_track, DrawerTab, HudState};
@@ -36,6 +37,9 @@ struct App {
 
     audio: AudioEngine,
     streaming: StreamingHub,
+    metrics_delay_line: MetricsDelayLine,
+    device_latency_profiles: BTreeMap<String, f32>,
+    last_audio_device: String,
     scene: VisualizerScene,
     hud: HudState,
     applied_atmo_version: u64,
@@ -104,9 +108,21 @@ impl App {
             let _ = loaded_cli;
         }
 
+        let initial_device = current_output_device_key();
+        let mut device_latency_profiles = loaded_cfg.device_latency_profiles;
+        if let Some(&saved_ms) = device_latency_profiles.get(&initial_device) {
+            scene.config.audio_sync_delay_ms = saved_ms.clamp(0.0, 500.0);
+        } else {
+            device_latency_profiles.insert(
+                initial_device.clone(),
+                scene.config.audio_sync_delay_ms.clamp(0.0, 500.0),
+            );
+        }
+
         let initial_saved = AppConfig {
             visual: scene.config,
             dsp: loaded_cfg.dsp,
+            device_latency_profiles: device_latency_profiles.clone(),
         };
         let last_was_loopback = streaming.loopback_active;
 
@@ -117,6 +133,9 @@ impl App {
             egui_state: None,
             audio,
             streaming,
+            metrics_delay_line: MetricsDelayLine::new(500),
+            device_latency_profiles,
+            last_audio_device: initial_device,
             scene,
             hud,
             applied_atmo_version: 0,
@@ -143,6 +162,7 @@ impl App {
         let current = AppConfig {
             visual: self.scene.config,
             dsp: self.audio.lock_control().dsp_config,
+            device_latency_profiles: self.device_latency_profiles.clone(),
         };
         if force || current != self.last_saved_config {
             current.save();
@@ -492,12 +512,38 @@ impl ApplicationHandler for App {
                     }
                 }
 
-                // Lock-free seqlock read from active audio source (loopback or local file)
-                let metrics = if self.streaming.loopback_active {
+                // Sync per-device audio output latency profile (auto-switches when Bluetooth connects/disconnects)
+                let cur_device = current_output_device_key();
+                if cur_device != self.last_audio_device {
+                    self.device_latency_profiles.insert(
+                        self.last_audio_device.clone(),
+                        self.scene.config.audio_sync_delay_ms.clamp(0.0, 500.0),
+                    );
+                    self.last_audio_device = cur_device.clone();
+                    if let Some(&saved_ms) = self.device_latency_profiles.get(&cur_device) {
+                        self.scene.config.audio_sync_delay_ms = saved_ms.clamp(0.0, 500.0);
+                    } else {
+                        self.scene.config.audio_sync_delay_ms = 0.0;
+                    }
+                    self.metrics_delay_line.clear();
+                } else {
+                    self.device_latency_profiles.insert(
+                        cur_device.clone(),
+                        self.scene.config.audio_sync_delay_ms.clamp(0.0, 500.0),
+                    );
+                }
+                self.hud.active_audio_device = cur_device;
+
+                // Lock-free seqlock read from active audio source, then pass through the visual delay line
+                let raw_metrics = if self.streaming.loopback_active {
                     self.streaming.bridge.read()
                 } else {
                     self.audio.bridge.read()
                 };
+                let delay_ms = self.scene.config.audio_sync_delay_ms.clamp(0.0, 500.0);
+                let metrics = self
+                    .metrics_delay_line
+                    .push_and_sample(now, raw_metrics, delay_ms);
                 let (active_pos_opt, active_len_opt) = if self.streaming.loopback_active {
                     (
                         active_snap.track.as_ref().map(|t| t.interpolated_position()),
@@ -508,10 +554,11 @@ impl ApplicationHandler for App {
                 } else {
                     (None, None)
                 };
+                let delay_sec = delay_ms as f64 / 1000.0;
                 let lyric_phrase = active_pos_opt.and_then(|pos| {
-                    active_snap
-                        .lyrics
-                        .active_phrase_at((pos + self.scene.config.lyric_offset_sec as f64).max(0.0))
+                    active_snap.lyrics.active_phrase_at(
+                        (pos - delay_sec + self.scene.config.lyric_offset_sec as f64).max(0.0),
+                    )
                 });
                 let track_progress = match (active_pos_opt, active_len_opt) {
                     (Some(pos), Some(len)) if len > 5.0 => Some((pos / len).clamp(0.0, 1.0) as f32),
@@ -599,6 +646,17 @@ impl ApplicationHandler for App {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
             }
         }
+    }
+}
+
+fn current_output_device_key() -> String {
+    #[cfg(target_os = "android")]
+    {
+        android_bridge::current_audio_device()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "default".to_string()
     }
 }
 

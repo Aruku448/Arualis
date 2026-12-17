@@ -31,7 +31,8 @@ pub fn draw_math_inspector(
     ui.spacing_mut().combo_width = (avail_w * 0.62).clamp(132.0, 196.0);
     ui.spacing_mut().item_spacing.y = 7.0;
 
-    let muted_col = Color32::from_rgb(184, 196, 218);
+    // High-contrast secondary text tuned for WCAG AA / APCA Lc >= 65 over smoked dark glass
+    let muted_col = Color32::from_rgb(202, 212, 230);
 
     match hud.settings_page {
         SettingsPage::Root => {
@@ -62,6 +63,11 @@ pub fn draw_math_inspector(
                     SettingsPage::DspEngine,
                     "DSP 数学引擎",
                     "谐振拓扑 · 映射曲线 · 频段观测",
+                ),
+                (
+                    SettingsPage::AudioSync,
+                    "声路延迟与校准",
+                    "蓝牙音画同步 · 听音点按校准 · 设备记忆",
                 ),
             ];
 
@@ -111,6 +117,17 @@ pub fn draw_math_inspector(
                     scene.reset_camera();
                 }
             });
+        }
+
+        SettingsPage::AudioSync => {
+            if draw_subpage_header(ui, "声路延迟与校准", accent) {
+                audio.stop_calibration_metronome();
+                hud.cal_taps_ms.clear();
+                hud.cal_last_sample_ms = None;
+                hud.settings_page = SettingsPage::Root;
+            }
+            ui.add_space(4.0);
+            draw_audio_sync_page(ui, hud, audio, scene, accent, muted_col);
         }
 
         #[cfg(target_os = "android")]
@@ -654,6 +671,13 @@ fn draw_category_card(
             );
             p.rect_stroke(front, CornerRadius::same(3), st, egui::StrokeKind::Middle);
         }
+        SettingsPage::AudioSync => {
+            // Minimal clock / acoustic sync dial
+            p.circle_stroke(ic, 6.8, st);
+            p.line_segment([ic, Pos2::new(ic.x, ic.y - 4.0)], Stroke::new(1.5_f32, icon_col));
+            p.line_segment([ic, Pos2::new(ic.x + 3.4, ic.y + 1.8)], Stroke::new(1.5_f32, icon_col));
+            p.circle_filled(ic, 1.3, icon_col);
+        }
         #[cfg(target_os = "android")]
         SettingsPage::AndroidPrivacy => {
             // Clean minimal shield outline
@@ -833,7 +857,7 @@ fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Colo
 
     // --- Section 1: System Permissions ---
     ui.label(
-        RichText::new("一 · 系统隐私权限")
+        RichText::new("一 · 系统权限")
             .size(11.0)
             .strong()
             .color(accent),
@@ -842,30 +866,30 @@ fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Colo
 
     draw_perm_row(
         ui,
-        "通知使用权（媒体同步）",
-        "读取其他音乐 App 正在播放的歌名、封面与进度；系统设置开启一次后永久生效。",
+        "通知使用权",
+        "同步其他音乐 App 的歌名、封面与进度，开启一次永久生效。",
         android_bridge::is_notification_listener_enabled(),
-        "前往系统设置开启",
+        "前往开启",
         &android_bridge::request_notification_listener_permission,
     );
     ui.add_space(6.0);
 
     draw_perm_row(
         ui,
-        "录音 / 音频分析权限",
-        "用于全局混音 Visualizer(0) 或麦克风环境拾音；仅首次授权一次，后续零弹窗。",
+        "音频分析权限",
+        "用于实时驱动 3D 光海，仅首次弹窗确认。",
         android_bridge::is_record_audio_granted(),
-        "授予音频权限",
+        "授予权限",
         &android_bridge::request_record_audio_permission,
     );
     ui.add_space(6.0);
 
     draw_perm_row(
         ui,
-        "本机音频读取权限",
-        "用于一键扫描手机本地无损/MP3 曲库（MediaStore），免去每次手动进文件夹。",
+        "本机音频读取",
+        "一键扫描手机本地无损与 MP3 曲库，免去手动找文件夹。",
         android_bridge::is_read_audio_granted(),
-        "授权并扫描曲库",
+        "授权并扫描",
         &android_bridge::request_scan_local_music,
     );
 
@@ -873,7 +897,7 @@ fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Colo
 
     // --- Section 2: Audio Capture Mode ---
     ui.label(
-        RichText::new("二 · 实时音频采集模式")
+        RichText::new("二 · 音频采集模式")
             .size(11.0)
             .strong()
             .color(accent),
@@ -881,25 +905,28 @@ fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Colo
     ui.add_space(2.0);
 
     let cur_mode = android_bridge::capture_mode();
-    let modes: &[(AndroidCaptureMode, &str, &str)] = &[
+    let modes: &[(AndroidCaptureMode, &str, &[&str], &str)] = &[
         (
             AndroidCaptureMode::GlobalMix,
-            "全局混音 Visualizer(0)（推荐 · 零弹窗）",
-            "读取系统全局混音输出，无需录屏弹窗；部分机型在蓝牙/USB DAC 直出时可能无信号。",
+            "全局混音",
+            &["推荐", "免弹窗"],
+            "外放与有线耳机即开即用，部分蓝牙设备可能无信号。",
         ),
         (
             AndroidCaptureMode::Microphone,
-            "麦克风环境拾音（零弹窗 · 适合音箱外放）",
-            "采集手机麦克风声音，不受蓝牙或音乐 App 屏蔽限制，适合作为桌面声控光海摆件。",
+            "麦克风拾音",
+            &["免弹窗", "外放桌搭"],
+            "采集环境声，不受蓝牙或音乐 App 限制，适合音箱外放。",
         ),
         (
             AndroidCaptureMode::PlaybackCapture,
-            "高精度系统内录（48kHz · 需每次确认）",
-            "支持蓝牙耳机与高保真内录；受 Android 隐私政策限制每次必须弹录屏确认框，且部分 App 会屏蔽内录。",
+            "高精度内录",
+            &["支持蓝牙", "每次确认"],
+            "48 kHz 立体声直采；按系统规定每次需确认，少数 App 会屏蔽。",
         ),
     ];
 
-    for &(mode, title, desc) in modes {
+    for &(mode, title, tags, desc) in modes {
         let selected = cur_mode == mode;
         let fill = if selected {
             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34)
@@ -918,7 +945,7 @@ fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Colo
             .inner_margin(egui::Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let dot = if selected { "● " } else { "○ " };
                     ui.label(
                         RichText::new(format!("{dot}{title}"))
@@ -927,12 +954,25 @@ fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Colo
                             .color(if selected {
                                 Color32::from_rgb(250, 252, 255)
                             } else {
-                                Color32::from_rgb(220, 228, 244)
+                                Color32::from_rgb(228, 234, 248)
                             }),
                     );
+                    for tag in tags {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 22))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(*tag)
+                                        .size(9.5)
+                                        .color(Color32::from_rgb(226, 234, 248)),
+                                );
+                            });
+                    }
                 });
-                ui.add_space(2.0);
-                ui.add(egui::Label::new(RichText::new(desc).size(10.5).color(muted_col)).wrap());
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(RichText::new(desc).size(10.8).color(muted_col)).wrap());
             })
             .response
             .interact(Sense::click());
@@ -944,9 +984,9 @@ fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Colo
 
     ui.add_space(8.0);
 
-    // --- Section 3: Android Privacy & Platform Notes ---
+    // --- Section 3: Quick Troubleshooting ---
     ui.label(
-        RichText::new("三 · 系统政策与影响说明")
+        RichText::new("三 · 常见问题指引")
             .size(11.0)
             .strong()
             .color(accent),
@@ -955,14 +995,252 @@ fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Colo
 
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let notes = "• Android 14+ 禁止持久化 MediaProjection 录屏令牌，高精度内录每次都需系统弹窗确认。\n\
-                     • 若第三方音乐 App 声明 allowAudioPlaybackCapture=false，内录会输出静音；此时可切至全局混音、麦克风拾音或直接播放本地无损文件。\n\
-                     • 为避免与 Android/HyperOS 系统 HDR 自动提亮冲突，本机已锁定 16-bit 内部渲染 + sRGB 安全输出。";
-        ui.add(egui::Label::new(RichText::new(notes).size(10.5).color(muted_col)).wrap());
+        let notes = "• 蓝牙无波动：切至「高精度内录」或「麦克风拾音」。\n\
+                     • 内录无声：部分音乐 App 禁止系统内录，可播放本地文件替代。\n\
+                     • 蓝牙音画不同步：前往「声路延迟与校准」做一次听音校准。";
+        ui.add(egui::Label::new(RichText::new(notes).size(10.8).color(muted_col)).wrap());
     });
 
     ui.add_space(8.0);
-    if soft_pill_btn(ui, "打开系统应用权限详情").clicked() {
+    if soft_pill_btn(ui, "打开系统应用设置").clicked() {
         android_bridge::open_app_system_settings();
     }
+}
+
+fn format_device_label(raw: &str) -> String {
+    if let Some(bt_name) = raw.strip_prefix("bluetooth:") {
+        format!("蓝牙 · {bt_name}")
+    } else {
+        match raw {
+            "bluetooth" => "蓝牙音频".to_string(),
+            "wired" => "有线耳机".to_string(),
+            "usb" => "USB 音频设备".to_string(),
+            "speaker" => "本机扬声器".to_string(),
+            _ => "默认输出设备".to_string(),
+        }
+    }
+}
+
+/// Interactive Tap-to-Sync Bluetooth / audio-path latency calibration & fine-tuning subpage.
+fn draw_audio_sync_page(
+    ui: &mut egui::Ui,
+    hud: &mut HudState,
+    audio: &AudioEngine,
+    scene: &mut VisualizerScene,
+    accent: Color32,
+    muted_col: Color32,
+) {
+    let card_frame = || {
+        egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
+            .stroke(Stroke::new(
+                0.75_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            ))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+    };
+
+    // 1. Active output device & current delay
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("当前输出")
+                    .size(11.5)
+                    .color(muted_col),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format_device_label(&hud.active_audio_device))
+                        .size(12.0)
+                        .strong()
+                        .color(Color32::from_rgb(246, 250, 255)),
+                );
+            });
+        });
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new("视觉光海与歌词会整体延后对应毫秒数，以对齐蓝牙耳机入耳时刻，并按设备自动记忆。")
+                    .size(10.8)
+                    .color(muted_col),
+            )
+            .wrap(),
+        );
+    });
+
+    ui.add_space(10.0);
+
+    // 2. Tap-to-Sync Interactive Calibration (Option B)
+    ui.label(
+        RichText::new("一 · 听音点按校准（推荐）")
+            .size(11.0)
+            .strong()
+            .color(accent),
+    );
+    ui.add_space(2.0);
+
+    let (cal_active, last_tick, tick_count) = audio.calibration_tick_info();
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if !cal_active {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("播放 120 BPM 滴答节拍，跟着耳机里听到的声音轻点 8 下即可自动测算延迟。")
+                        .size(10.8)
+                        .color(muted_col),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            if ui
+                .add_sized(
+                    Vec2::new(ui.available_width(), 38.0),
+                    egui::Button::new(
+                        RichText::new("开始听音校准")
+                            .size(12.5)
+                            .strong()
+                            .color(Color32::from_rgb(14, 16, 24)),
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(242, 246, 255, 242))
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(14)),
+                )
+                .clicked()
+            {
+                hud.cal_taps_ms.clear();
+                hud.cal_last_recorded_tick = 0;
+                hud.cal_last_sample_ms = None;
+                audio.start_calibration_metronome();
+            }
+        } else {
+            const TARGET_TAPS: usize = 8;
+            let count = hud.cal_taps_ms.len();
+            let pulse = last_tick
+                .map(|t| (1.0 - (t.elapsed().as_secs_f32() / 0.14)).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("进度：{count} / {TARGET_TAPS}"))
+                        .size(12.0)
+                        .strong()
+                        .color(Color32::from_rgb(246, 250, 255)),
+                );
+                if let Some(last_ms) = hud.cal_last_sample_ms {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("本次 {last_ms:.0} ms"))
+                                .size(11.0)
+                                .color(accent),
+                        );
+                    });
+                }
+            });
+            ui.add_space(6.0);
+
+            // Large accessible 56pt touch target for accurate rhythmic tapping
+            let tap_fill = Color32::from_rgba_unmultiplied(
+                accent.r(),
+                accent.g(),
+                accent.b(),
+                (52.0 + pulse * 68.0) as u8,
+            );
+            let tap_btn = ui.add_sized(
+                Vec2::new(ui.available_width(), 56.0),
+                egui::Button::new(
+                    RichText::new("听到滴答声时轻点此处")
+                        .size(13.5)
+                        .strong()
+                        .color(Color32::from_rgb(252, 254, 255)),
+                )
+                .fill(tap_fill)
+                .stroke(Stroke::new(1.2_f32, accent))
+                .corner_radius(CornerRadius::same(16)),
+            );
+
+            if tap_btn.clicked() {
+                if let Some(tick_t) = last_tick {
+                    if tick_count != hud.cal_last_recorded_tick {
+                        hud.cal_last_recorded_tick = tick_count;
+                        let raw_ms = tick_t.elapsed().as_secs_f32() * 1000.0;
+                        // Ignore extreme accidental double-taps (< 5 ms) or missed-beat tail (> 460 ms)
+                        if (5.0..=460.0).contains(&raw_ms) {
+                            // Compensate ~20 ms typical touch-reaction overhead for tighter ear lock
+                            let est_ms = (raw_ms - 20.0).clamp(0.0, 450.0);
+                            hud.cal_taps_ms.push(est_ms);
+                            hud.cal_last_sample_ms = Some(est_ms);
+
+                            if hud.cal_taps_ms.len() >= TARGET_TAPS {
+                                let mut sorted = hud.cal_taps_ms.clone();
+                                sorted.sort_by(|a, b| a.total_cmp(b));
+                                // Trim lowest 1 and highest 1 outliers, take median of middle 6
+                                let mid = &sorted[1..sorted.len() - 1];
+                                let median = 0.5 * (mid[mid.len() / 2 - 1] + mid[mid.len() / 2]);
+                                let rounded = (median / 5.0).round() * 5.0;
+                                scene.config.audio_sync_delay_ms = rounded.clamp(0.0, 500.0);
+                                audio.stop_calibration_metronome();
+                                hud.status_toast =
+                                    Some(format!("校准完成：声路延迟已设为 {:.0} ms", rounded));
+                                hud.cal_taps_ms.clear();
+                            }
+                        }
+                    }
+                }
+            }
+
+            ui.add_space(6.0);
+            if soft_pill_btn(ui, "停止校准").clicked() {
+                audio.stop_calibration_metronome();
+                hud.cal_taps_ms.clear();
+                hud.cal_last_sample_ms = None;
+            }
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // 3. Fine adjustment (+/-5 ms) & presets
+    ui.label(
+        RichText::new("二 · 精细微调与预设")
+            .size(11.0)
+            .strong()
+            .color(accent),
+    );
+    ui.add_space(2.0);
+
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(
+            egui::Slider::new(&mut scene.config.audio_sync_delay_ms, 0.0..=450.0)
+                .step_by(1.0)
+                .suffix(" ms")
+                .text("视觉延后"),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for (label, delta) in [("-10", -10.0_f32), ("-5", -5.0), ("+5", 5.0), ("+10", 10.0)] {
+                if soft_pill_btn(ui, &format!("{label} ms")).clicked() {
+                    scene.config.audio_sync_delay_ms =
+                        (scene.config.audio_sync_delay_ms + delta).clamp(0.0, 450.0);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for (label, val) in [
+                ("外放 0ms", 0.0_f32),
+                ("低延迟 60ms", 60.0),
+                ("蓝牙 200ms", 200.0),
+                ("LDAC 280ms", 280.0),
+            ] {
+                if soft_pill_btn(ui, label).clicked() {
+                    scene.config.audio_sync_delay_ms = val;
+                }
+            }
+        });
+    });
 }

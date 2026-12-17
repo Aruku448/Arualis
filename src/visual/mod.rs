@@ -157,6 +157,9 @@ pub struct VisualConfig {
     pub verbatim_lyrics: bool,
     pub show_translation: bool,
     pub lyric_offset_sec: f32,
+    /// Audio-output path latency compensation in milliseconds (e.g. 180–280 ms for Bluetooth).
+    /// Delays both 3D visuals and synced lyrics together so they align with ear arrival!
+    pub audio_sync_delay_ms: f32,
     // Tunable frosted-glass & sky-canopy appearance parameters
     pub glass_blur_radius: f32,
     pub glass_opacity: f32,
@@ -193,6 +196,7 @@ impl Default for VisualConfig {
             verbatim_lyrics: true,
             show_translation: true,
             lyric_offset_sec: 0.0,
+            audio_sync_delay_ms: 0.0,
             glass_blur_radius: 4.0,
             glass_opacity: 0.98,
             glass_frost_gain: 0.29,

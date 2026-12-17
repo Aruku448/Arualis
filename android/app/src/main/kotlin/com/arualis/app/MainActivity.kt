@@ -7,10 +7,15 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -50,12 +55,14 @@ class MainActivity : GameActivity() {
     private var captureWanted = false
     private var pendingCaptureAfterPermission = false
     private var pendingScanAfterPermission = false
+    private var audioDeviceCallback: AudioDeviceCallback? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyImmersiveMode()
         syncNotificationListenerPermission()
+        registerAudioDeviceWatcher()
     }
 
     override fun onResume() {
@@ -106,6 +113,50 @@ class MainActivity : GameActivity() {
         }
         val hasRead = ContextCompat.checkSelfPermission(this, readPerm) == PackageManager.PERMISSION_GRANTED
         NativeBridge.nativeOnPermissionsState(hasRecord, hasRead)
+        reportCurrentAudioOutputDevice()
+    }
+
+    private fun registerAudioDeviceWatcher() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val cb = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                reportCurrentAudioOutputDevice()
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                reportCurrentAudioOutputDevice()
+            }
+        }
+        audioDeviceCallback = cb
+        am.registerAudioDeviceCallback(cb, Handler(Looper.getMainLooper()))
+        reportCurrentAudioOutputDevice()
+    }
+
+    private fun reportCurrentAudioOutputDevice() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val bt = outputs.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        }
+        val key = when {
+            bt != null -> {
+                val name = bt.productName?.toString()?.trim().orEmpty()
+                if (name.isNotEmpty()) "bluetooth:$name" else "bluetooth"
+            }
+            outputs.any {
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_USB_DEVICE
+            } -> "usb"
+            outputs.any {
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+            } -> "wired"
+            else -> "speaker"
+        }
+        NativeBridge.nativeOnAudioDeviceChanged(key)
     }
 
     // -----------------------------------------------------------------------
@@ -278,6 +329,10 @@ class MainActivity : GameActivity() {
 
     override fun onDestroy() {
         stopAllCapturesInternal()
+        audioDeviceCallback?.let { cb ->
+            (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.unregisterAudioDeviceCallback(cb)
+        }
+        audioDeviceCallback = null
         super.onDestroy()
     }
 

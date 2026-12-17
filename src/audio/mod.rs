@@ -52,6 +52,10 @@ pub struct SharedAudioControl {
     pub playhead_updated_at: Instant,
     pub pending_seek: Option<usize>,
     pub track_changed: bool,
+    /// Tap-to-Sync audio latency calibration metronome (120 BPM / 500 ms period).
+    pub calibration_active: bool,
+    pub calibration_last_tick: Option<Instant>,
+    pub calibration_tick_count: u64,
 }
 
 impl Default for SharedAudioControl {
@@ -67,6 +71,9 @@ impl Default for SharedAudioControl {
             playhead_updated_at: Instant::now(),
             pending_seek: None,
             track_changed: false,
+            calibration_active: false,
+            calibration_last_tick: None,
+            calibration_tick_count: 0,
         }
     }
 }
@@ -110,6 +117,38 @@ impl AudioEngine {
     pub fn release_output_stream(&self) {
         let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
+    }
+
+    /// Start the 120 BPM (500 ms period) synthetic click metronome for Tap-to-Sync
+    /// Bluetooth/audio-path latency calibration.
+    pub fn start_calibration_metronome(&self) {
+        self.ensure_output_stream();
+        let mut ctrl = self.lock_control();
+        ctrl.calibration_active = true;
+        ctrl.calibration_last_tick = None;
+        ctrl.calibration_tick_count = 0;
+    }
+
+    /// Stop the calibration metronome and release the output stream if no local track is playing.
+    pub fn stop_calibration_metronome(&self) {
+        let should_release = {
+            let mut ctrl = self.lock_control();
+            ctrl.calibration_active = false;
+            !ctrl.playing && ctrl.playlist.is_empty()
+        };
+        if should_release {
+            self.release_output_stream();
+        }
+    }
+
+    /// Query calibration metronome state: `(active, last_tick_instant, tick_count)`.
+    pub fn calibration_tick_info(&self) -> (bool, Option<Instant>, u64) {
+        let ctrl = self.lock_control();
+        (
+            ctrl.calibration_active,
+            ctrl.calibration_last_tick,
+            ctrl.calibration_tick_count,
+        )
     }
 
     /// Poison-safe lock helper for shared audio playback & DSP configuration.
@@ -216,6 +255,9 @@ struct AudioCallbackProcessor {
     current_track: Option<Arc<DecodedTrack>>,
     playhead: usize,
     mono_block: Vec<f32>,
+    calibration_active: bool,
+    cal_period_samples: usize,
+    cal_sample_pos: usize,
 }
 
 impl AudioCallbackProcessor {
@@ -224,6 +266,7 @@ impl AudioCallbackProcessor {
         bridge: Arc<SpectrumBridge>,
         control: Arc<Mutex<SharedAudioControl>>,
     ) -> Self {
+        let cal_period_samples = ((out_rate as f64) * 0.5).round().max(4000.0) as usize;
         Self {
             out_rate: out_rate as f64,
             src_rate: CANONICAL_SAMPLE_RATE as f64,
@@ -242,6 +285,9 @@ impl AudioCallbackProcessor {
             current_track: None,
             playhead: 0,
             mono_block: Vec::with_capacity(4096),
+            calibration_active: false,
+            cal_period_samples,
+            cal_sample_pos: 0,
         }
     }
 
@@ -262,6 +308,10 @@ impl AudioCallbackProcessor {
             self.volume = ctrl.volume;
             self.loop_mode = ctrl.loop_mode;
             self.dsp.set_config(ctrl.dsp_config);
+            if ctrl.calibration_active && !self.calibration_active {
+                self.cal_sample_pos = 0;
+            }
+            self.calibration_active = ctrl.calibration_active;
 
             if ctrl.track_changed {
                 ctrl.track_changed = false;
@@ -385,7 +435,35 @@ impl AudioCallbackProcessor {
     }
 
     #[inline]
+    fn next_calibration_click(&mut self) -> f32 {
+        if !self.calibration_active {
+            return 0.0;
+        }
+        let pos = self.cal_sample_pos;
+        if pos == 0 {
+            if let Ok(mut ctrl) = self.control.try_lock() {
+                ctrl.calibration_last_tick = Some(Instant::now());
+                ctrl.calibration_tick_count = ctrl.calibration_tick_count.wrapping_add(1);
+            }
+        }
+        self.cal_sample_pos = (pos + 1) % self.cal_period_samples;
+        // Crisp 18 ms 1046.5 Hz (C6) woodblock-like ping with fast exponential decay
+        let t = pos as f64 / self.out_rate;
+        if t < 0.018 {
+            let env = (-t * 220.0).exp() * (1.0 - (-t * 2500.0).exp());
+            let tone = (std::f64::consts::TAU * 1046.5 * t).sin();
+            (tone * env * 0.52) as f32
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
     fn next_device_stereo(&mut self) -> [f32; 2] {
+        let click = self.next_calibration_click();
+        if self.calibration_active {
+            return [click, click];
+        }
         let step = self.src_rate / self.out_rate;
         if (step - 1.0).abs() < 1e-6 {
             return self.next_native_stereo();

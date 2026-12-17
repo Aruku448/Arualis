@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,8 @@ use crate::visual::VisualConfig;
 pub struct AppConfig {
     pub visual: VisualConfig,
     pub dsp: PrismatonConfig,
+    /// Per-audio-device calibrated delay profiles in milliseconds (e.g. `"bluetooth:AirPods": 210.0`).
+    pub device_latency_profiles: BTreeMap<String, f32>,
 }
 
 impl Default for AppConfig {
@@ -18,6 +21,7 @@ impl Default for AppConfig {
         Self {
             visual: VisualConfig::default(),
             dsp: PrismatonConfig::default(),
+            device_latency_profiles: BTreeMap::new(),
         }
     }
 }
