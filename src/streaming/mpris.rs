@@ -720,8 +720,8 @@ mod windows_smtc {
                             .saturating_mul(10_000_000)
                             + (since_unix.subsec_nanos() as i64 / 100);
                         let delta_sec = (now_100ns - upd_100ns) as f64 / 10_000_000.0;
-                        if (0.0..=3600.0).contains(&delta_sec) {
-                            pos_sec += delta_sec;
+                        if (-2.0..=3600.0).contains(&delta_sec) {
+                            pos_sec += delta_sec.max(0.0);
                         }
                     }
                 }
