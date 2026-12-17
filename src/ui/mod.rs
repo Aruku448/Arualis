@@ -115,16 +115,16 @@ impl HudState {
     }
 
     /// Restore HUD / drawer visibility cleanly when returning from another Android app or
-    /// system permission dialog so controls never get stuck invisible mid-retreat animation.
+    /// system permission dialog so glass frame and UI content are 100% synchronized immediately.
     pub fn reset_on_resume(&mut self) {
         self.last_interaction = Instant::now();
         self.last_pointer_pos = None;
         self.scrub_frac = None;
         self.pending_ui_scale = None;
         if self.drawer_open {
-            self.drawer_alpha = self.drawer_alpha.max(0.88);
+            self.drawer_alpha = 1.0;
         } else {
-            self.hud_alpha = self.hud_alpha.max(0.88);
+            self.hud_alpha = 1.0;
         }
     }
 }
@@ -743,9 +743,9 @@ pub fn draw_hud(
     let dt_clamped = frame_dt.clamp(1e-4, 0.05);
     let drawer_want = hud.drawer_open && !hud.zen_mode;
     if drawer_want {
-        hud.drawer_alpha = (hud.drawer_alpha + dt_clamped / 0.26).min(1.0);
+        hud.drawer_alpha = (hud.drawer_alpha + dt_clamped / 0.22).min(1.0);
     } else {
-        hud.drawer_alpha = (hud.drawer_alpha - dt_clamped / 0.46).max(0.0);
+        hud.drawer_alpha = (hud.drawer_alpha - dt_clamped / 0.42).max(0.0);
     }
     let da = hud.drawer_alpha.clamp(0.0, 1.0);
     let da_eased = ease_out_cubic(((da - 0.25) / 0.75).clamp(0.0, 1.0));
@@ -1385,11 +1385,11 @@ pub fn draw_hud(
             || hud.last_interaction.elapsed().as_secs_f32() < idle_timeout
     };
     // Two-phase asymmetric droplet morph for bottom dock:
-    // Snappy wake (0.26s) so controls are immediately clickable; poetic unhurried condensation (0.48s) into bottom edge!
+    // Snappy wake (0.22s) so glass and UI controls materialize together; smooth retreat (0.42s).
     if keep_awake {
-        hud.hud_alpha = (hud.hud_alpha + dt_clamped / 0.26).min(1.0);
+        hud.hud_alpha = (hud.hud_alpha + dt_clamped / 0.22).min(1.0);
     } else {
-        hud.hud_alpha = (hud.hud_alpha - dt_clamped / 0.48).max(0.0);
+        hud.hud_alpha = (hud.hud_alpha - dt_clamped / 0.42).max(0.0);
     }
 
     // Unified Borderless Soft-Rounded Frosted Glass Theme (ZERO harsh wireframe strokes!)
@@ -2361,9 +2361,9 @@ struct DropletMorph {
     content_alpha: f32,
 }
 
-/// Consistent two-phase frosted-glass droplet morph:
-/// - Phase 1 (`p ∈ [0.00..0.36]`): liquid droplet emerges from / dissolves seamlessly into screen border
-/// - Phase 2 (`p ∈ [0.30..1.00]`): droplet expands smoothly into full capsule/drawer (and fades UI content cleanly)
+/// Synchronized frosted-glass droplet morph:
+/// Glass frame expansion and UI content fade stay tightly coupled (no long empty-glass dead zone
+/// where the glass border is visible while egui controls are invisible / unclickable).
 fn eval_droplet_morph(
     p: f32,
     target_rect: Rect,
@@ -2372,8 +2372,8 @@ fn eval_droplet_morph(
     target_radius: f32,
 ) -> DropletMorph {
     let p = p.clamp(0.0, 1.0);
-    let edge_t = smoothstep_unit(p / 0.36);
-    let expand_t = ease_out_cubic((p - 0.30) / 0.70);
+    let edge_t = smoothstep_unit(p / 0.34);
+    let expand_t = ease_out_cubic((p - 0.10) / 0.90);
 
     let cx = border_anchor.x + (target_rect.center().x - border_anchor.x) * edge_t;
     let cy = border_anchor.y + (target_rect.center().y - border_anchor.y) * edge_t;
@@ -2391,8 +2391,8 @@ fn eval_droplet_morph(
             corner_radius: r,
             alpha: edge_t,
         },
-        // Content materializes cleanly once the droplet has nearly finished expanding (zero edge clipping!)
-        content_alpha: smoothstep_unit((p - 0.62) / 0.38),
+        // Content fades in smoothly right alongside glass expansion (starts at p=0.18, full by p=0.72)
+        content_alpha: smoothstep_unit((p - 0.18) / 0.54),
     }
 }
 

@@ -21,6 +21,7 @@ static LOCAL_MEDIA_ACTIONS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static LAST_LOCAL_NOTIF: OnceLock<Mutex<(bool, bool, String, String)>> = OnceLock::new();
 static MEDIA_SESSION: OnceLock<Mutex<Option<MprisTrackInfo>>> = OnceLock::new();
 static AUDIO_OUTPUT_DEVICE: OnceLock<Mutex<String>> = OnceLock::new();
+static LOCALE_ENV: OnceLock<Mutex<(Option<i32>, String, String)>> = OnceLock::new();
 static NOTIFICATION_LISTENER_ENABLED: AtomicBool = AtomicBool::new(false);
 static RECORD_AUDIO_GRANTED: AtomicBool = AtomicBool::new(false);
 static READ_AUDIO_GRANTED: AtomicBool = AtomicBool::new(false);
@@ -90,6 +91,14 @@ fn audio_device_slot() -> &'static Mutex<String> {
 
 pub fn current_audio_device() -> String {
     audio_device_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn locale_env() -> (Option<i32>, String, String) {
+    LOCALE_ENV
+        .get_or_init(|| Mutex::new((None, String::new(), String::new())))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -591,6 +600,21 @@ pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnLocalMediaActio
             .unwrap_or_else(|e| e.into_inner());
         guard.push_back(act);
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnLocaleEnv<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    utc_offset_minutes: jint,
+    tz_id: JString<'local>,
+    locale_tag: JString<'local>,
+) {
+    let tz = jstring_to_rust(&mut env, tz_id);
+    let loc = jstring_to_rust(&mut env, locale_tag);
+    let slot = LOCALE_ENV.get_or_init(|| Mutex::new((None, String::new(), String::new())));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = (Some(utc_offset_minutes), tz, loc);
 }
 
 #[no_mangle]

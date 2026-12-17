@@ -1,8 +1,10 @@
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
+
+use super::detective::{self, CandidateMeta, SourceId, TrackClues};
 
 /// A single timed word/syllable inside a lyric line (for YRC / TTML / Enhanced LRC).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +83,12 @@ impl SyncedLyrics {
 
 #[derive(Deserialize)]
 struct LrcLibResponse {
+    #[serde(rename = "trackName", default)]
+    track_name: String,
+    #[serde(rename = "artistName", default)]
+    artist_name: String,
+    #[serde(rename = "albumName", default)]
+    album_name: String,
     #[serde(rename = "syncedLyrics")]
     synced_lyrics: Option<String>,
     duration: Option<f64>,
@@ -112,7 +120,24 @@ struct NcmSearchResult {
 struct NcmSearchSong {
     id: u64,
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     duration: u64,
+    #[serde(default)]
+    artists: Vec<NcmSearchArtist>,
+    album: Option<NcmSearchAlbum>,
+}
+
+#[derive(Deserialize)]
+struct NcmSearchArtist {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct NcmSearchAlbum {
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +150,10 @@ struct KugouSearchResp {
 struct KugouCandidate {
     id: String,
     accesskey: String,
+    #[serde(default)]
+    song: String,
+    #[serde(default)]
+    singer: String,
     #[serde(default)]
     duration: u64,
     #[serde(default)]
@@ -163,6 +192,8 @@ struct KrcLanguageEntry {
 /// Overseas users never wait 8–12 s on blocked/slow mainland APIs: as soon as LRCLIB returns,
 /// Track B is given a short grace window (1.2 s for Latin titles, 2.4 s for CJK/NetEase tracks)
 /// to upgrade to syllable-level / bilingual lyrics before immediately returning LRCLIB.
+/// Backward-compatible wrapper using Detective analysis with default context.
+#[allow(dead_code)]
 pub fn fetch_synced_lyrics(
     title: &str,
     artist: &str,
@@ -170,10 +201,20 @@ pub fn fetch_synced_lyrics(
     duration_sec: f64,
     mpris_url: &str,
 ) -> SyncedLyrics {
-    let clean_title = title.trim().to_string();
-    let clean_artist = artist.trim().to_string();
-    let clean_album = album.trim().to_string();
-    if clean_title.is_empty() {
+    let clues = TrackClues::analyze(title, artist, album, "", None);
+    fetch_synced_lyrics_with_clues(&clues, duration_sec, mpris_url)
+}
+
+/// Context-aware dual-track lyrics resolver powered by the Detective engine:
+/// - Short-circuits pure instrumental / off-vocal tracks so wrong vocal lyrics are never attached
+/// - Uses inferred region + player ecosystem + passive SourceHealthBoard circuit breaker
+/// - Strictly scores LRCLIB / NetEase / Kugou candidates by artist, title, version & duration
+pub fn fetch_synced_lyrics_with_clues(
+    clues: &TrackClues,
+    duration_sec: f64,
+    mpris_url: &str,
+) -> SyncedLyrics {
+    if clues.clean_title.is_empty() || clues.is_instrumental {
         return SyncedLyrics::default();
     }
 
@@ -183,11 +224,11 @@ pub fn fetch_synced_lyrics(
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
         .map(|s| s.to_string());
 
-    let has_east_asian = contains_east_asian(&clean_title) || contains_east_asian(&clean_artist);
-    let wait_for_verbatim = if direct_ncm_id.is_some() || has_east_asian {
-        Duration::from_millis(2400)
+    let has_east_asian = clues.has_east_asian();
+    let wait_for_verbatim = if direct_ncm_id.is_some() {
+        Duration::from_millis(2600)
     } else {
-        Duration::from_millis(1200)
+        clues.lyric_grace_window()
     };
 
     enum FetchResult {
@@ -200,11 +241,13 @@ pub fn fetch_synced_lyrics(
     // Track A: Global LRCLIB
     {
         let tx_g = tx.clone();
-        let t = clean_title.clone();
-        let a = clean_artist.clone();
-        let al = clean_album.clone();
+        let c = clues.clone();
         std::thread::spawn(move || {
-            let res = fetch_lrclib_lyrics(&t, &a, &al, duration_sec);
+            let res = if detective::source_is_available(SourceId::Lrclib) {
+                fetch_lrclib_lyrics(&c, duration_sec)
+            } else {
+                None
+            };
             let _ = tx_g.send(FetchResult::Global(res));
         });
     }
@@ -212,10 +255,9 @@ pub fn fetch_synced_lyrics(
     // Track B: East Asian Verbatim (AMLL TTML / NetEase YRC / Kugou KRC / NetEase LRC+tlyric)
     {
         let tx_v = tx;
-        let t = clean_title;
-        let a = clean_artist;
+        let c = clues.clone();
         std::thread::spawn(move || {
-            let res = fetch_east_asian_lyrics(&t, &a, duration_sec, direct_ncm_id);
+            let res = fetch_east_asian_lyrics(&c, duration_sec, direct_ncm_id);
             let _ = tx_v.send(FetchResult::Verbatim(res));
         });
     }
@@ -259,7 +301,7 @@ pub fn fetch_synced_lyrics(
         (Some(vl), Some(gl)) => {
             let v_verbatim = vl.lines.iter().any(|l| !l.words.is_empty());
             let v_bilingual = vl.lines.iter().any(|l| l.translation.is_some());
-            if v_verbatim || (v_bilingual && has_east_asian) {
+            if v_verbatim || (v_bilingual && (has_east_asian || clues.prefer_east_asian_sources())) {
                 vl
             } else {
                 gl
@@ -271,17 +313,8 @@ pub fn fetch_synced_lyrics(
     }
 }
 
-fn contains_east_asian(s: &str) -> bool {
-    s.chars().any(|c| {
-        ('\u{3040}'..='\u{30FF}').contains(&c)
-            || ('\u{4E00}'..='\u{9FFF}').contains(&c)
-            || ('\u{AC00}'..='\u{D7AF}').contains(&c)
-    })
-}
-
 fn fetch_east_asian_lyrics(
-    clean_title: &str,
-    clean_artist: &str,
+    clues: &TrackClues,
     duration_sec: f64,
     mut ncm_id: Option<String>,
 ) -> Option<SyncedLyrics> {
@@ -290,16 +323,22 @@ fn fetch_east_asian_lyrics(
         .build()
         .new_agent();
 
+    let ncm_available = detective::source_is_available(SourceId::NetEase);
+
     // Resolve NetEase ID via public search for local files / Spotify / non-NetEase players
-    if ncm_id.is_none() && !clean_title.is_empty() {
-        ncm_id = search_netease_song_id(&agent, clean_title, clean_artist, duration_sec);
+    if ncm_id.is_none() && ncm_available {
+        ncm_id = search_netease_song_id(&agent, clues, duration_sec);
     }
 
     let mut lrc_fallback: Option<SyncedLyrics> = None;
 
     if let Some(ref id) = ncm_id {
         // Fetch NetEase lyric payload once (prefer local YesPlayMusic fast-path, else public API)
-        let ncm_payload = fetch_netease_lyric_payload(&agent, id);
+        let ncm_payload = if ncm_available {
+            fetch_netease_lyric_payload(&agent, id)
+        } else {
+            None
+        };
         let mut ncm_yrc: Option<SyncedLyrics> = None;
 
         if let Some(parsed) = ncm_payload {
@@ -324,28 +363,41 @@ fn fetch_east_asian_lyrics(
             }
         }
 
-        // Tier 1 (Verbatim): AMLL community TTML DB (hand-crafted Apple Music syllable timing!)
-        let ttml_agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_millis(1800)))
-            .build()
-            .new_agent();
-        let ttml_url = format!(
-            "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/{id}.ttml"
-        );
-        if let Ok(mut resp) = ttml_agent
-            .get(&ttml_url)
-            .header("User-Agent", "PrismatonVisualizer/0.1")
-            .call()
-        {
-            if let Ok(body) = resp.body_mut().read_to_string() {
-                let mut ttml = parse_ttml(&body);
-                if !ttml.lines.is_empty() {
-                    if ttml.lines.iter().all(|l| l.translation.is_none()) {
-                        if let Some(ref fb) = lrc_fallback {
-                            inherit_translations(&mut ttml.lines, &fb.lines);
+        // Tier 1 (Verbatim): AMLL community TTML DB (skipped automatically if GitHub Raw is tripped!)
+        if detective::source_is_available(SourceId::AmllGithub) {
+            let ttml_agent = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_millis(1600)))
+                .build()
+                .new_agent();
+            let ttml_url = format!(
+                "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/ncm-lyrics/{id}.ttml"
+            );
+            let t0 = Instant::now();
+            match ttml_agent
+                .get(&ttml_url)
+                .header("User-Agent", "PrismatonVisualizer/0.1")
+                .call()
+            {
+                Ok(mut resp) => {
+                    detective::record_source_success(SourceId::AmllGithub, t0.elapsed());
+                    if let Ok(body) = resp.body_mut().read_to_string() {
+                        let mut ttml = parse_ttml(&body);
+                        if !ttml.lines.is_empty() {
+                            if ttml.lines.iter().all(|l| l.translation.is_none()) {
+                                if let Some(ref fb) = lrc_fallback {
+                                    inherit_translations(&mut ttml.lines, &fb.lines);
+                                }
+                            }
+                            return Some(ttml);
                         }
                     }
-                    return Some(ttml);
+                }
+                Err(ureq::Error::StatusCode(404)) => {
+                    // 404 means GitHub is reachable, just no TTML entry for this track ID
+                    detective::record_source_success(SourceId::AmllGithub, t0.elapsed());
+                }
+                Err(_) => {
+                    detective::record_source_failure(SourceId::AmllGithub);
                 }
             }
         }
@@ -357,8 +409,8 @@ fn fetch_east_asian_lyrics(
     }
 
     // Tier 3 (Verbatim): Kugou Music KRC syllable-level lyrics (huge CN/JP/ACG/EN verbatim coverage!)
-    if !clean_title.is_empty() {
-        if let Some(mut krc) = fetch_kugou_krc(&agent, clean_title, clean_artist, duration_sec) {
+    if detective::source_is_available(SourceId::Kugou) {
+        if let Some(mut krc) = fetch_kugou_krc(&agent, clues, duration_sec) {
             if krc.lines.iter().all(|l| l.translation.is_none()) {
                 if let Some(ref fb) = lrc_fallback {
                     inherit_translations(&mut krc.lines, &fb.lines);
@@ -372,85 +424,104 @@ fn fetch_east_asian_lyrics(
     lrc_fallback
 }
 
-fn fetch_lrclib_lyrics(
-    clean_title: &str,
-    clean_artist: &str,
-    album: &str,
-    duration_sec: f64,
-) -> Option<SyncedLyrics> {
+fn fetch_lrclib_lyrics(clues: &TrackClues, duration_sec: f64) -> Option<SyncedLyrics> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_millis(3500)))
         .build()
         .new_agent();
 
-    // 1. Public LRCLIB `/api/get` exact match
+    // 1. Public LRCLIB `/api/get` exact match (using cleaned title & primary artist)
     let mut req = agent
         .get("https://lrclib.net/api/get")
         .header("User-Agent", "PrismatonVisualizer/0.1")
-        .query("track_name", clean_title);
-    if !clean_artist.is_empty() {
-        req = req.query("artist_name", clean_artist);
+        .query("track_name", &clues.clean_title);
+    if !clues.primary_artist.is_empty() {
+        req = req.query("artist_name", &clues.primary_artist);
     }
-    if !album.is_empty() {
-        req = req.query("album_name", album);
+    if !clues.clean_album.is_empty() {
+        req = req.query("album_name", &clues.clean_album);
     }
     if duration_sec > 1.0 {
         let dur_str = format!("{}", duration_sec.round() as u64);
         req = req.query("duration", &dur_str);
     }
 
-    if let Ok(mut resp) = req.call() {
-        if let Ok(body) = resp.body_mut().read_to_string() {
-            if let Ok(parsed) = serde_json::from_str::<LrcLibResponse>(&body) {
-                if let Some(raw) = parsed.synced_lyrics {
-                    let lrc = parse_lrc(&raw);
-                    if !lrc.lines.is_empty() {
-                        return Some(lrc);
+    let t0 = Instant::now();
+    match req.call() {
+        Ok(mut resp) => {
+            detective::record_source_success(SourceId::Lrclib, t0.elapsed());
+            if let Ok(body) = resp.body_mut().read_to_string() {
+                if let Ok(parsed) = serde_json::from_str::<LrcLibResponse>(&body) {
+                    if let Some(raw) = parsed.synced_lyrics {
+                        let lrc = parse_lrc(&raw);
+                        if !lrc.lines.is_empty() {
+                            return Some(lrc);
+                        }
                     }
                 }
             }
         }
+        Err(ureq::Error::StatusCode(404)) => {
+            detective::record_source_success(SourceId::Lrclib, t0.elapsed());
+        }
+        Err(_) => {
+            detective::record_source_failure(SourceId::Lrclib);
+            return None;
+        }
     }
 
-    // 2. Public LRCLIB `/api/search` fuzzy fallback
-    let search_q = if clean_artist.is_empty() {
-        clean_title.to_string()
-    } else {
-        format!("{clean_title} {clean_artist}")
-    };
-    if let Ok(mut resp) = agent
-        .get("https://lrclib.net/api/search")
-        .header("User-Agent", "PrismatonVisualizer/0.1")
-        .query("q", &search_q)
-        .call()
-    {
-        if let Ok(body) = resp.body_mut().read_to_string() {
-            if let Ok(results) = serde_json::from_str::<Vec<LrcLibResponse>>(&body) {
-                let mut best: Option<(f64, SyncedLyrics)> = None;
-                for item in results {
-                    if let Some(raw) = item.synced_lyrics {
-                        let lrc = parse_lrc(&raw);
-                        if lrc.lines.is_empty() {
-                            continue;
-                        }
-                        let dur_diff = match item.duration {
-                            Some(d) if duration_sec > 1.0 => (d - duration_sec).abs(),
-                            _ => 5.0,
-                        };
-                        if dur_diff <= 15.0 {
-                            let replace = match &best {
-                                None => true,
-                                Some((best_diff, _)) => dur_diff < *best_diff,
+    // 2. Public LRCLIB `/api/search` fuzzy fallback with Detective candidate scoring
+    let query_pairs = clues.search_query_pairs();
+    for (t, a) in query_pairs.iter().take(2) {
+        let search_q = if a.is_empty() {
+            t.clone()
+        } else {
+            format!("{t} {a}")
+        };
+        let t1 = Instant::now();
+        match agent
+            .get("https://lrclib.net/api/search")
+            .header("User-Agent", "PrismatonVisualizer/0.1")
+            .query("q", &search_q)
+            .call()
+        {
+            Ok(mut resp) => {
+                detective::record_source_success(SourceId::Lrclib, t1.elapsed());
+                if let Ok(body) = resp.body_mut().read_to_string() {
+                    if let Ok(results) = serde_json::from_str::<Vec<LrcLibResponse>>(&body) {
+                        let mut best: Option<(i32, SyncedLyrics)> = None;
+                        for item in results {
+                            let Some(raw) = item.synced_lyrics else {
+                                continue;
                             };
-                            if replace {
-                                best = Some((dur_diff, lrc));
+                            let lrc = parse_lrc(&raw);
+                            if lrc.lines.is_empty() {
+                                continue;
                             }
+                            let sc = detective::score_candidate(
+                                clues,
+                                &CandidateMeta {
+                                    title: &item.track_name,
+                                    artist: &item.artist_name,
+                                    album: &item.album_name,
+                                    duration_sec: item.duration,
+                                    target_duration_sec: duration_sec,
+                                },
+                                false,
+                            );
+                            if sc >= 20 && best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+                                best = Some((sc, lrc));
+                            }
+                        }
+                        if let Some((_, lrc)) = best {
+                            return Some(lrc);
                         }
                     }
                 }
-                if let Some((_, lrc)) = best {
-                    return Some(lrc);
-                }
+            }
+            Err(_) => {
+                detective::record_source_failure(SourceId::Lrclib);
+                return None;
             }
         }
     }
@@ -460,42 +531,68 @@ fn fetch_lrclib_lyrics(
 
 fn search_netease_song_id(
     agent: &ureq::Agent,
-    title: &str,
-    artist: &str,
+    clues: &TrackClues,
     duration_sec: f64,
 ) -> Option<String> {
-    let query = if artist.is_empty() {
-        title.to_string()
-    } else {
-        format!("{title} {artist}")
-    };
-    let mut resp = agent
-        .get("https://music.163.com/api/search/get/web")
-        .header("User-Agent", "Mozilla/5.0")
-        .header("Referer", "https://music.163.com/")
-        .query("s", &query)
-        .query("type", "1")
-        .query("limit", "5")
-        .call()
-        .ok()?;
-    let body = resp.body_mut().read_to_string().ok()?;
-    let parsed: NcmSearchResp = serde_json::from_str(&body).ok()?;
-    let songs = parsed.result?.songs?;
-    if songs.is_empty() {
-        return None;
-    }
-    if duration_sec > 5.0 {
-        let mut best: Option<(f64, u64)> = None;
+    let query_pairs = clues.search_query_pairs();
+    for (t, a) in query_pairs.iter().take(2) {
+        let query = if a.is_empty() {
+            t.clone()
+        } else {
+            format!("{t} {a}")
+        };
+        let t0 = Instant::now();
+        let Ok(mut resp) = agent
+            .get("https://music.163.com/api/search/get/web")
+            .header("User-Agent", "Mozilla/5.0")
+            .header("Referer", "https://music.163.com/")
+            .query("s", &query)
+            .query("type", "1")
+            .query("limit", "6")
+            .call()
+        else {
+            detective::record_source_failure(SourceId::NetEase);
+            return None;
+        };
+        detective::record_source_success(SourceId::NetEase, t0.elapsed());
+        let Ok(body) = resp.body_mut().read_to_string() else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<NcmSearchResp>(&body) else {
+            continue;
+        };
+        let Some(songs) = parsed.result.and_then(|r| r.songs) else {
+            continue;
+        };
+        let mut best: Option<(i32, u64)> = None;
         for s in songs {
-            let diff = (s.duration as f64 / 1000.0 - duration_sec).abs();
-            if diff <= 12.0 && best.map_or(true, |(bd, _)| diff < bd) {
-                best = Some((diff, s.id));
+            let artist_joined = s
+                .artists
+                .iter()
+                .map(|ar| ar.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let alb = s.album.as_ref().map(|al| al.name.as_str()).unwrap_or("");
+            let sc = detective::score_candidate(
+                clues,
+                &CandidateMeta {
+                    title: &s.name,
+                    artist: &artist_joined,
+                    album: alb,
+                    duration_sec: Some(s.duration as f64 / 1000.0),
+                    target_duration_sec: duration_sec,
+                },
+                false,
+            );
+            if sc >= 18 && best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+                best = Some((sc, s.id));
             }
         }
-        best.map(|(_, id)| id.to_string())
-    } else {
-        Some(songs[0].id.to_string())
+        if let Some((_, id)) = best {
+            return Some(id.to_string());
+        }
     }
+    None
 }
 
 fn fetch_netease_lyric_payload(agent: &ureq::Agent, id: &str) -> Option<YpmLyricResp> {
@@ -516,26 +613,31 @@ fn fetch_netease_lyric_payload(agent: &ureq::Agent, id: &str) -> Option<YpmLyric
     let pub_url = format!(
         "https://interface3.music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1&yv=1&ytv=-1"
     );
-    let mut resp = agent
+    let t0 = Instant::now();
+    let Ok(mut resp) = agent
         .get(&pub_url)
         .header("User-Agent", "Mozilla/5.0")
         .header("Referer", "https://music.163.com/")
         .call()
-        .ok()?;
+    else {
+        detective::record_source_failure(SourceId::NetEase);
+        return None;
+    };
+    detective::record_source_success(SourceId::NetEase, t0.elapsed());
     let body = resp.body_mut().read_to_string().ok()?;
     serde_json::from_str::<YpmLyricResp>(&body).ok()
 }
 
 fn fetch_kugou_krc(
     agent: &ureq::Agent,
-    title: &str,
-    artist: &str,
+    clues: &TrackClues,
     duration_sec: f64,
 ) -> Option<SyncedLyrics> {
-    let keyword = if artist.is_empty() {
-        title.to_string()
+    let (t, a) = clues.search_query_pairs().into_iter().next()?;
+    let keyword = if a.is_empty() {
+        t
     } else {
-        format!("{artist} - {title}")
+        format!("{a} - {t}")
     };
     let mut req = agent
         .get("https://lyrics.kugou.com/search")
@@ -553,32 +655,41 @@ fn fetch_kugou_krc(
         req = req.query("duration", &dur_ms_str);
     }
 
-    let mut resp = req.call().ok()?;
+    let t0 = Instant::now();
+    let Ok(mut resp) = req.call() else {
+        detective::record_source_failure(SourceId::Kugou);
+        return None;
+    };
+    detective::record_source_success(SourceId::Kugou, t0.elapsed());
     let body = resp.body_mut().read_to_string().ok()?;
     let search: KugouSearchResp = serde_json::from_str(&body).ok()?;
     if search.candidates.is_empty() {
         return None;
     }
 
-    // Pick best duration-matched candidate with highest score
-    let mut cands = search.candidates;
-    cands.sort_by(|a, b| {
-        let da = if duration_sec > 5.0 {
-            (a.duration as f64 / 1000.0 - duration_sec).abs()
-        } else {
-            0.0
-        };
-        let db = if duration_sec > 5.0 {
-            (b.duration as f64 / 1000.0 - duration_sec).abs()
-        } else {
-            0.0
-        };
-        let ok_a = da <= 10.0;
-        let ok_b = db <= 10.0;
-        ok_b.cmp(&ok_a).then_with(|| b.score.cmp(&a.score))
-    });
+    // Score candidates with Detective (artist + title + duration + Kugou confidence)
+    let mut scored: Vec<(i32, KugouCandidate)> = search
+        .candidates
+        .into_iter()
+        .map(|cand| {
+            let det = detective::score_candidate(
+                clues,
+                &CandidateMeta {
+                    title: &cand.song,
+                    artist: &cand.singer,
+                    album: "",
+                    duration_sec: Some(cand.duration as f64 / 1000.0),
+                    target_duration_sec: duration_sec,
+                },
+                false,
+            );
+            (det + (cand.score / 5).clamp(0, 12), cand)
+        })
+        .filter(|(sc, _)| *sc >= 16)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
 
-    for cand in cands.into_iter().take(2) {
+    for (_, cand) in scored.into_iter().take(2) {
         if duration_sec > 5.0 && (cand.duration as f64 / 1000.0 - duration_sec).abs() > 12.0 {
             continue;
         }

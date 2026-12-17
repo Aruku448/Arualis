@@ -1,9 +1,13 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use glam::Vec3;
 use image::imageops::FilterType;
+
+use super::detective::{
+    self, CandidateMeta, PlayerEcosystem, ScriptHint, SourceId, TrackClues,
+};
 
 pub const SCAN_GRID_W: usize = 64;
 pub const SCAN_GRID_H: usize = 64;
@@ -109,11 +113,20 @@ pub fn fetch_and_extract_cover(art_url: &str) -> Result<CoverAtmosphere, String>
 
 #[derive(serde::Deserialize)]
 struct ItunesSearchResp {
+    #[serde(default)]
     results: Vec<ItunesItem>,
 }
 
 #[derive(serde::Deserialize)]
 struct ItunesItem {
+    #[serde(rename = "trackName")]
+    track_name: Option<String>,
+    #[serde(rename = "artistName")]
+    artist_name: Option<String>,
+    #[serde(rename = "collectionName")]
+    collection_name: Option<String>,
+    #[serde(rename = "trackTimeMillis")]
+    track_time_millis: Option<u64>,
     #[serde(rename = "artworkUrl100")]
     artwork_url_100: Option<String>,
 }
@@ -126,26 +139,76 @@ struct DeezerSearchResp {
 
 #[derive(serde::Deserialize)]
 struct DeezerTrackItem {
+    title: Option<String>,
+    duration: Option<u64>,
+    artist: Option<DeezerArtist>,
     album: Option<DeezerAlbum>,
 }
 
 #[derive(serde::Deserialize)]
+struct DeezerArtist {
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
 struct DeezerAlbum {
+    title: Option<String>,
     cover_xl: Option<String>,
     cover_big: Option<String>,
 }
 
-/// Asynchronously look up high-res album artwork online via global free APIs:
-/// 1. Apple iTunes Search API (global US storefront + script-aware JP/KR/CN regional storefront fallback)
-/// 2. Deezer Public API (`cover_xl` 1000×1000 — zero API key, fast worldwide, strong EU/NA/JP/KR catalog)
+#[derive(serde::Deserialize)]
+struct NcmCoverSearchResp {
+    result: Option<NcmCoverSearchResult>,
+}
+
+#[derive(serde::Deserialize)]
+struct NcmCoverSearchResult {
+    #[serde(default)]
+    songs: Vec<NcmCoverSong>,
+}
+
+#[derive(serde::Deserialize)]
+struct NcmCoverSong {
+    name: Option<String>,
+    duration: Option<u64>,
+    #[serde(default)]
+    artists: Vec<NcmCoverArtist>,
+    album: Option<NcmCoverAlbum>,
+}
+
+#[derive(serde::Deserialize)]
+struct NcmCoverArtist {
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct NcmCoverAlbum {
+    name: Option<String>,
+    #[serde(rename = "picUrl")]
+    pic_url: Option<String>,
+}
+
+/// Backward-compatible wrapper using Detective analysis with default context.
+#[allow(dead_code)]
 pub fn fetch_online_cover(title: &str, artist: &str, album: &str) -> Result<CoverAtmosphere, String> {
-    let query = [artist.trim(), title.trim(), album.trim()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .take(2)
-        .collect::<Vec<_>>()
-        .join(" ");
-    if query.is_empty() {
+    let clues = TrackClues::analyze(title, artist, album, "", None);
+    fetch_online_cover_with_clues(&clues, 0.0)
+}
+
+/// Context-aware online cover resolver powered by the Detective engine:
+/// - Same-album & repeated-track LRU cache (0 ms hit)
+/// - Multi-dimensional candidate scoring (strict artist correlation, album match, version check)
+/// - Adaptive source routing across Apple iTunes (song + album fallback), NetEase, and Deezer
+pub fn fetch_online_cover_with_clues(
+    clues: &TrackClues,
+    duration_sec: f64,
+) -> Result<CoverAtmosphere, String> {
+    if let Some(cached) = detective::lookup_cached_cover(clues) {
+        return Ok(cached);
+    }
+    let query_pairs = clues.search_query_pairs();
+    if query_pairs.is_empty() && clues.clean_album.is_empty() {
         return Err("empty search query".to_string());
     }
 
@@ -154,67 +217,328 @@ pub fn fetch_online_cover(title: &str, artist: &str, album: &str) -> Result<Cove
         .build()
         .new_agent();
 
-    // Build ordered iTunes storefronts: always try US (global catalog), plus regional storefront
-    // when the title/artist contains Japanese, Korean, or Chinese script.
-    let mut storefronts: Vec<&'static str> = vec!["us"];
-    let combined = format!("{title} {artist} {album}");
-    if combined.chars().any(|c| ('\u{3040}'..='\u{30FF}').contains(&c)) {
-        storefronts.push("jp");
-    } else if combined.chars().any(|c| ('\u{AC00}'..='\u{D7AF}').contains(&c)) {
-        storefronts.push("kr");
-    } else if combined.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
-        storefronts.push("cn");
+    const MIN_ACCEPT_SCORE: i32 = 22;
+    const HIGH_CONFIDENCE_SCORE: i32 = 68;
+
+    let mut best: Option<(i32, String)> = None;
+    let consider = |best: &mut Option<(i32, String)>, score: i32, url: String| {
+        if score >= MIN_ACCEPT_SCORE && best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            *best = Some((score, url));
+        }
+    };
+
+    let netease_first = clues.ecosystem == PlayerEcosystem::NetEase
+        || (clues.prefer_east_asian_sources() && clues.script_hint == ScriptHint::Chinese);
+
+    // 1. NetEase fast path for NetEase ecosystem & Chinese / ACG tracks
+    if netease_first && detective::source_is_available(SourceId::NetEase) {
+        if let Some((sc, url)) = search_netease_cover(&agent, clues, &query_pairs, duration_sec) {
+            consider(&mut best, sc, url);
+        }
     }
 
-    for country in storefronts {
-        if let Ok(mut resp) = agent
+    // 2. Apple iTunes Search API (region- & script-ordered storefronts, candidate-scored)
+    if best.as_ref().is_none_or(|(s, _)| *s < HIGH_CONFIDENCE_SCORE)
+        && detective::source_is_available(SourceId::Itunes)
+    {
+        for country in clues.ordered_itunes_storefronts() {
+            if let Some((sc, url)) =
+                search_itunes_cover(&agent, clues, &query_pairs, country, duration_sec)
+            {
+                consider(&mut best, sc, url);
+                if sc >= HIGH_CONFIDENCE_SCORE {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Album-entity iTunes fallback (ideal for game OSTs, classical symphonies, album-only releases)
+    if best.as_ref().is_none_or(|(s, _)| *s < 46)
+        && !clues.clean_album.is_empty()
+        && detective::source_is_available(SourceId::Itunes)
+    {
+        for country in clues.ordered_itunes_storefronts().into_iter().take(2) {
+            if let Some((sc, url)) = search_itunes_album_cover(&agent, clues, country) {
+                consider(&mut best, sc, url);
+                if sc >= HIGH_CONFIDENCE_SCORE {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. Deezer Public API (1000×1000 cover_xl, strong global/EU/JP/KR catalog)
+    if best.as_ref().is_none_or(|(s, _)| *s < HIGH_CONFIDENCE_SCORE)
+        && detective::source_is_available(SourceId::Deezer)
+    {
+        if let Some((sc, url)) = search_deezer_cover(&agent, clues, &query_pairs, duration_sec) {
+            consider(&mut best, sc, url);
+        }
+    }
+
+    // 5. NetEase fallback for non-Chinese East Asian / doujin tracks if iTunes+Deezer missed
+    if !netease_first
+        && best.as_ref().is_none_or(|(s, _)| *s < 48)
+        && clues.prefer_east_asian_sources()
+        && detective::source_is_available(SourceId::NetEase)
+    {
+        if let Some((sc, url)) = search_netease_cover(&agent, clues, &query_pairs, duration_sec) {
+            consider(&mut best, sc, url);
+        }
+    }
+
+    if let Some((score, url)) = best {
+        log::debug!(
+            "Detective cover winner (score={score}) for '{}' - '{}': {url}",
+            clues.clean_artist,
+            clues.clean_title
+        );
+        let atmo = fetch_and_extract_cover(&url)?;
+        detective::store_cached_cover(clues, &atmo);
+        return Ok(atmo);
+    }
+
+    Err("no confident online cover match".to_string())
+}
+
+fn search_itunes_cover(
+    agent: &ureq::Agent,
+    clues: &TrackClues,
+    query_pairs: &[(String, String)],
+    country: &str,
+    duration_sec: f64,
+) -> Option<(i32, String)> {
+    let mut best: Option<(i32, String)> = None;
+    for (t, a) in query_pairs.iter().take(2) {
+        let query = if a.is_empty() {
+            t.clone()
+        } else {
+            format!("{a} {t}")
+        };
+        let t0 = Instant::now();
+        match agent
             .get("https://itunes.apple.com/search")
             .header("User-Agent", "PrismatonVisualizer/0.1")
             .query("term", &query)
             .query("country", country)
             .query("entity", "song")
-            .query("limit", "3")
+            .query("limit", "6")
             .call()
         {
-            if let Ok(body) = resp.body_mut().read_to_string() {
-                if let Ok(parsed) = serde_json::from_str::<ItunesSearchResp>(&body) {
-                    for item in parsed.results {
-                        if let Some(url100) = item.artwork_url_100 {
+            Ok(mut resp) => {
+                detective::record_source_success(SourceId::Itunes, t0.elapsed());
+                if let Ok(body) = resp.body_mut().read_to_string() {
+                    if let Ok(parsed) = serde_json::from_str::<ItunesSearchResp>(&body) {
+                        for item in parsed.results {
+                            let Some(url100) = item.artwork_url_100 else {
+                                continue;
+                            };
+                            let sc = detective::score_candidate(
+                                clues,
+                                &CandidateMeta {
+                                    title: item.track_name.as_deref().unwrap_or(""),
+                                    artist: item.artist_name.as_deref().unwrap_or(""),
+                                    album: item.collection_name.as_deref().unwrap_or(""),
+                                    duration_sec: item
+                                        .track_time_millis
+                                        .map(|ms| ms as f64 / 1000.0),
+                                    target_duration_sec: duration_sec,
+                                },
+                                true,
+                            );
                             let hi_res = url100.replace("100x100bb", "600x600bb");
-                            if let Ok(atmo) = fetch_and_extract_cover(&hi_res) {
-                                return Ok(atmo);
+                            if best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+                                best = Some((sc, hi_res));
                             }
                         }
                     }
                 }
             }
+            Err(_) => {
+                detective::record_source_failure(SourceId::Itunes);
+                return best;
+            }
+        }
+        if best.as_ref().is_some_and(|(s, _)| *s >= 60) {
+            break;
         }
     }
+    best
+}
 
-    // Fallback: Deezer Public API (free, zero API key, fast globally, 1000×1000 cover_xl)
-    if let Ok(mut resp) = agent
+fn search_itunes_album_cover(
+    agent: &ureq::Agent,
+    clues: &TrackClues,
+    country: &str,
+) -> Option<(i32, String)> {
+    let query = if clues.primary_artist.is_empty() {
+        clues.clean_album.clone()
+    } else {
+        format!("{} {}", clues.primary_artist, clues.clean_album)
+    };
+    let t0 = Instant::now();
+    let Ok(mut resp) = agent
+        .get("https://itunes.apple.com/search")
+        .header("User-Agent", "PrismatonVisualizer/0.1")
+        .query("term", &query)
+        .query("country", country)
+        .query("entity", "album")
+        .query("limit", "5")
+        .call()
+    else {
+        detective::record_source_failure(SourceId::Itunes);
+        return None;
+    };
+    detective::record_source_success(SourceId::Itunes, t0.elapsed());
+    let body = resp.body_mut().read_to_string().ok()?;
+    let parsed: ItunesSearchResp = serde_json::from_str(&body).ok()?;
+    let mut best: Option<(i32, String)> = None;
+    for item in parsed.results {
+        let Some(url100) = item.artwork_url_100 else {
+            continue;
+        };
+        // For album entity, match against album title + artist (use clean_album as title proxy)
+        let alb = item.collection_name.as_deref().unwrap_or("");
+        let sc = detective::score_candidate(
+            clues,
+            &CandidateMeta {
+                title: &clues.clean_title,
+                artist: item.artist_name.as_deref().unwrap_or(""),
+                album: alb,
+                duration_sec: None,
+                target_duration_sec: 0.0,
+            },
+            true,
+        ) - 14; // Slightly below exact song+album match so exact track matches still win
+        let hi_res = url100.replace("100x100bb", "600x600bb");
+        if best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+            best = Some((sc, hi_res));
+        }
+    }
+    best
+}
+
+fn search_deezer_cover(
+    agent: &ureq::Agent,
+    clues: &TrackClues,
+    query_pairs: &[(String, String)],
+    duration_sec: f64,
+) -> Option<(i32, String)> {
+    let (t, a) = query_pairs.first()?;
+    let query = if a.is_empty() {
+        t.clone()
+    } else {
+        format!("{a} {t}")
+    };
+    let t0 = Instant::now();
+    let Ok(mut resp) = agent
         .get("https://api.deezer.com/search")
         .header("User-Agent", "PrismatonVisualizer/0.1")
         .query("q", &query)
-        .query("limit", "3")
+        .query("limit", "6")
         .call()
-    {
-        if let Ok(body) = resp.body_mut().read_to_string() {
-            if let Ok(parsed) = serde_json::from_str::<DeezerSearchResp>(&body) {
-                for item in parsed.data {
-                    if let Some(alb) = item.album {
-                        if let Some(url) = alb.cover_xl.or(alb.cover_big) {
-                            if let Ok(atmo) = fetch_and_extract_cover(&url) {
-                                return Ok(atmo);
-                            }
-                        }
-                    }
-                }
-            }
+    else {
+        detective::record_source_failure(SourceId::Deezer);
+        return None;
+    };
+    detective::record_source_success(SourceId::Deezer, t0.elapsed());
+    let body = resp.body_mut().read_to_string().ok()?;
+    let parsed: DeezerSearchResp = serde_json::from_str(&body).ok()?;
+    let mut best: Option<(i32, String)> = None;
+    for item in parsed.data {
+        let Some(alb) = item.album else {
+            continue;
+        };
+        let Some(url) = alb.cover_xl.or(alb.cover_big) else {
+            continue;
+        };
+        let sc = detective::score_candidate(
+            clues,
+            &CandidateMeta {
+                title: item.title.as_deref().unwrap_or(""),
+                artist: item
+                    .artist
+                    .as_ref()
+                    .and_then(|ar| ar.name.as_deref())
+                    .unwrap_or(""),
+                album: alb.title.as_deref().unwrap_or(""),
+                duration_sec: item.duration.map(|s| s as f64),
+                target_duration_sec: duration_sec,
+            },
+            true,
+        );
+        if best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+            best = Some((sc, url));
         }
     }
+    best
+}
 
-    Err("no online cover match".to_string())
+fn search_netease_cover(
+    agent: &ureq::Agent,
+    clues: &TrackClues,
+    query_pairs: &[(String, String)],
+    duration_sec: f64,
+) -> Option<(i32, String)> {
+    let (t, a) = query_pairs.first()?;
+    let query = if a.is_empty() {
+        t.clone()
+    } else {
+        format!("{t} {a}")
+    };
+    let t0 = Instant::now();
+    let Ok(mut resp) = agent
+        .get("https://music.163.com/api/search/get/web")
+        .header("User-Agent", "Mozilla/5.0")
+        .header("Referer", "https://music.163.com/")
+        .query("s", &query)
+        .query("type", "1")
+        .query("limit", "6")
+        .call()
+    else {
+        detective::record_source_failure(SourceId::NetEase);
+        return None;
+    };
+    detective::record_source_success(SourceId::NetEase, t0.elapsed());
+    let body = resp.body_mut().read_to_string().ok()?;
+    let parsed: NcmCoverSearchResp = serde_json::from_str(&body).ok()?;
+    let songs = parsed.result?.songs;
+    let mut best: Option<(i32, String)> = None;
+    for s in songs {
+        let Some(alb) = s.album else {
+            continue;
+        };
+        let Some(pic) = alb.pic_url.filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let artist_joined = s
+            .artists
+            .iter()
+            .filter_map(|ar| ar.name.as_deref())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let sc = detective::score_candidate(
+            clues,
+            &CandidateMeta {
+                title: s.name.as_deref().unwrap_or(""),
+                artist: &artist_joined,
+                album: alb.name.as_deref().unwrap_or(""),
+                duration_sec: s.duration.map(|ms| ms as f64 / 1000.0),
+                target_duration_sec: duration_sec,
+            },
+            true,
+        );
+        let hi_res = if pic.starts_with("http://") {
+            format!("https://{}?param=600y600", &pic[7..])
+        } else {
+            format!("{pic}?param=600y600")
+        };
+        if best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+            best = Some((sc, hi_res));
+        }
+    }
+    best
 }
 
 /// Perceptual chroma-weighted 36-bin hue-histogram dominant color extractor.

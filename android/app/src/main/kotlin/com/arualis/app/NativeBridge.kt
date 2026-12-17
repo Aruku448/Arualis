@@ -32,5 +32,7 @@ object NativeBridge {
 
     external fun nativeOnLocalMediaAction(action: String)
 
+    external fun nativeOnLocaleEnv(utcOffsetMinutes: Int, tzId: String, localeTag: String)
+
     external fun nativePushLoopbackPcm(samples: FloatArray, count: Int, sampleRate: Int)
 }

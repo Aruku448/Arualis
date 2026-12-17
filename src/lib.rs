@@ -56,6 +56,7 @@ struct App {
     last_cursor: Option<(f64, f64)>,
     active_touches: HashMap<u64, (f64, f64)>,
     last_pinch_dist: Option<f64>,
+    pending_pointer_reset: bool,
 }
 
 impl App {
@@ -151,6 +152,7 @@ impl App {
             last_cursor: None,
             active_touches: HashMap::new(),
             last_pinch_dist: None,
+            pending_pointer_reset: false,
         }
     }
 
@@ -207,6 +209,9 @@ impl ApplicationHandler for App {
                 None,
             ));
             self.hud.reset_on_resume();
+            self.egui_ctx.set_zoom_factor(self.scene.config.ui_scale);
+            self.egui_ctx.stop_dragging();
+            self.pending_pointer_reset = true;
             self.active_touches.clear();
             self.last_pinch_dist = None;
             self.last_frame = Instant::now();
@@ -265,6 +270,8 @@ impl ApplicationHandler for App {
         // so auto-faded mobile controls always respond immediately even during retreat animations!
         if matches!(event, WindowEvent::Focused(true)) {
             self.hud.reset_on_resume();
+            self.egui_ctx.stop_dragging();
+            self.pending_pointer_reset = true;
             self.active_touches.clear();
             self.last_pinch_dist = None;
             #[cfg(target_os = "android")]
@@ -606,7 +613,11 @@ impl ApplicationHandler for App {
                 };
                 self.scene.update(dt, &metrics, lyric_phrase, track_progress);
 
-                let raw_input = egui_state.take_egui_input(window);
+                let mut raw_input = egui_state.take_egui_input(window);
+                if self.pending_pointer_reset {
+                    self.pending_pointer_reset = false;
+                    raw_input.events.push(egui::Event::PointerGone);
+                }
                 let full_output = self.egui_ctx.run(raw_input, |ctx| {
                     draw_hud(
                         ctx,

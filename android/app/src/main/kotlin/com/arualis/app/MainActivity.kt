@@ -63,8 +63,16 @@ class MainActivity : GameActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyImmersiveMode()
         registerWindowInsetsWatcher()
+        reportLocaleEnv()
         syncNotificationListenerPermission()
         registerAudioDeviceWatcher()
+    }
+
+    private fun reportLocaleEnv() {
+        val tz = java.util.TimeZone.getDefault()
+        val offMin = tz.getOffset(System.currentTimeMillis()) / 60000
+        val loc = java.util.Locale.getDefault().toLanguageTag()
+        NativeBridge.nativeOnLocaleEnv(offMin, tz.id ?: "", loc)
     }
 
     private fun registerWindowInsetsWatcher() {

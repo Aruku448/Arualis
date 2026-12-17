@@ -1,4 +1,5 @@
 pub mod color_extract;
+pub mod detective;
 pub mod loopback;
 pub mod lyrics;
 pub mod mpris;
@@ -173,12 +174,18 @@ impl StreamingHub {
             snap.atmosphere_version += 1;
         }
 
-        // 1. Background cover-art resolution (embedded -> sidecar -> online iTunes API)
+        // 1. Background cover-art resolution (embedded -> sidecar -> Detective online + album LRU cache)
+        let clues = detective::TrackClues::analyze(
+            &track.title,
+            &track.artist,
+            &track.album,
+            "",
+            track.source_path.as_deref(),
+        );
         let embedded_cover = track.embedded_cover.clone();
         let src_path = track.source_path.clone();
-        let title_c = track.title.clone();
-        let artist_c = track.artist.clone();
-        let album_c = track.album.clone();
+        let dur_c = track.duration_sec();
+        let clues_c = clues.clone();
         let snap_c = Arc::clone(&self.local_snapshot);
         let epoch_c = Arc::clone(&self.local_epoch);
         thread::spawn(move || {
@@ -194,8 +201,10 @@ impl StreamingHub {
                 }
             }
 
-            if resolved.is_none() {
-                resolved = color_extract::fetch_online_cover(&title_c, &artist_c, &album_c).ok();
+            if let Some(ref atmo) = resolved {
+                detective::store_cached_cover(&clues_c, atmo);
+            } else {
+                resolved = color_extract::fetch_online_cover_with_clues(&clues_c, dur_c).ok();
             }
 
             if let Some(atmo) = resolved {
@@ -214,6 +223,7 @@ impl StreamingHub {
         //             offline alignment on the full PCM; once ready, atomically swap `snap.lyrics`
         //             WITHOUT bumping `track_version` so springs smoothly take over with zero jump!
         let track_l = Arc::clone(track);
+        let clues_l = clues;
         let snap_l = Arc::clone(&self.local_snapshot);
         let epoch_l = Arc::clone(&self.local_epoch);
         thread::spawn(move || {
@@ -231,10 +241,8 @@ impl StreamingHub {
             }
 
             if lrc.lines.is_empty() {
-                lrc = lyrics::fetch_synced_lyrics(
-                    &track_l.title,
-                    &track_l.artist,
-                    &track_l.album,
+                lrc = lyrics::fetch_synced_lyrics_with_clues(
+                    &clues_l,
                     track_l.duration_sec(),
                     "",
                 );
@@ -588,20 +596,20 @@ fn mpris_watcher_loop(
                 let title = tr.title.clone();
                 let artist = tr.artist.clone();
                 let album = tr.album.clone();
+                let player_name = tr.player_name.clone();
                 let dur = tr.length_sec;
                 let mpris_url = tr.mpris_url.clone();
+                let clues = detective::TrackClues::analyze(&title, &artist, &album, &player_name, None);
 
                 // If the media player (e.g. browser / lightweight player) provided no cover art,
-                // fall back to online global cover lookup (iTunes + Deezer) so album atmosphere works!
+                // fall back to Detective online cover lookup (NetEase + iTunes + Deezer + album cache)!
                 if !art_changed && tr.art_url.is_empty() && tr.art_bytes.is_none() {
-                    let t_c = title.clone();
-                    let a_c = artist.clone();
-                    let al_c = album.clone();
+                    let clues_c = clues.clone();
                     let snap_c = Arc::clone(&snapshot);
                     let epoch_c = Arc::clone(&art_epoch);
                     let my_epoch = art_epoch.fetch_add(1, Ordering::Relaxed) + 1;
                     thread::spawn(move || {
-                        if let Ok(atmo) = color_extract::fetch_online_cover(&t_c, &a_c, &al_c) {
+                        if let Ok(atmo) = color_extract::fetch_online_cover_with_clues(&clues_c, dur) {
                             if epoch_c.load(Ordering::Relaxed) == my_epoch {
                                 let mut snap = snap_c.lock().unwrap_or_else(|e| e.into_inner());
                                 snap.atmosphere = atmo;
@@ -624,7 +632,7 @@ fn mpris_watcher_loop(
                         return;
                     }
 
-                    let lrc = lyrics::fetch_synced_lyrics(&title, &artist, &album, dur, &mpris_url);
+                    let lrc = lyrics::fetch_synced_lyrics_with_clues(&clues, dur, &mpris_url);
                     let mut snap = snap_l.lock().unwrap_or_else(|e| e.into_inner());
                     // Guard against out-of-order HTTP responses after rapid track skipping!
                     if snap.track_version == expected_ver {
