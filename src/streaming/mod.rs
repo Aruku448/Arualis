@@ -596,10 +596,20 @@ fn mpris_watcher_loop(
                 let title = tr.title.clone();
                 let artist = tr.artist.clone();
                 let album = tr.album.clone();
-                let player_name = tr.player_name.clone();
+                let player_fingerprint = format!("{} {}", tr.player_name, tr.bus_name);
                 let dur = tr.length_sec;
-                let mpris_url = tr.mpris_url.clone();
-                let clues = detective::TrackClues::analyze(&title, &artist, &album, &player_name, None);
+                let mpris_hint = if !tr.mpris_url.is_empty() {
+                    tr.mpris_url.clone()
+                } else {
+                    tr.track_id.clone()
+                };
+                let clues = detective::TrackClues::analyze(
+                    &title,
+                    &artist,
+                    &album,
+                    &player_fingerprint,
+                    None,
+                );
 
                 // If the media player (e.g. browser / lightweight player) provided no cover art,
                 // fall back to Detective online cover lookup (NetEase + iTunes + Deezer + album cache)!
@@ -632,7 +642,7 @@ fn mpris_watcher_loop(
                         return;
                     }
 
-                    let lrc = lyrics::fetch_synced_lyrics_with_clues(&clues, dur, &mpris_url);
+                    let lrc = lyrics::fetch_synced_lyrics_with_clues(&clues, dur, &mpris_hint);
                     let mut snap = snap_l.lock().unwrap_or_else(|e| e.into_inner());
                     // Guard against out-of-order HTTP responses after rapid track skipping!
                     if snap.track_version == expected_ver {

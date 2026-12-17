@@ -276,7 +276,14 @@ pub fn classify_player(player_name: &str, is_local: bool) -> PlayerEcosystem {
         || p.contains("网易")
     {
         PlayerEcosystem::NetEase
-    } else if p.contains("qqmusic") || p.contains("tencent") || p.contains("kugou") || p.contains("kuwo") {
+    } else if p.contains("qqmusic")
+        || p.contains("qq音乐")
+        || p.contains("tencent")
+        || p.contains("kugou")
+        || p.contains("酷狗")
+        || p.contains("kuwo")
+        || p.contains("酷我")
+    {
         PlayerEcosystem::Tencent
     } else if p.contains("apple") || p.contains("itunes") {
         PlayerEcosystem::AppleMusic
@@ -574,6 +581,22 @@ impl TrackClues {
         }
         if self.clean_artist != self.primary_artist && !self.clean_artist.is_empty() {
             push_pair(self.core_title.clone(), self.clean_artist.clone());
+        }
+        pairs
+    }
+
+    /// Same-origin query pairs: when the active player IS the target catalog (e.g. NetEase Cloud
+    /// Music), try the verbatim `(raw_title, raw_artist)` first so platform-native versions/tags
+    /// match 1:1 before falling back to normalized queries.
+    pub fn origin_query_pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = Vec::with_capacity(4);
+        if self.ecosystem == PlayerEcosystem::NetEase && !self.raw_title.is_empty() {
+            pairs.push((self.raw_title.clone(), self.raw_artist.clone()));
+        }
+        for pair in self.search_query_pairs() {
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
         }
         pairs
     }
@@ -1247,5 +1270,28 @@ mod tests {
         assert!(toks.iter().any(|t| t == "周杰伦"));
         assert!(toks.iter().any(|t| t == "梁心颐"));
         assert!(toks.iter().any(|t| t == "Jay Chou"));
+    }
+
+    #[test]
+    fn test_netease_origin_priority_and_package_classification() {
+        assert_eq!(
+            classify_player("网易云音乐 com.netease.cloudmusic", false),
+            PlayerEcosystem::NetEase
+        );
+        assert_eq!(
+            classify_player("QQ音乐 com.tencent.qqmusic", false),
+            PlayerEcosystem::Tencent
+        );
+        let clues = TrackClues::analyze(
+            "晴天 (Live) [无损]",
+            "周杰伦",
+            "无与伦比演唱会",
+            "网易云音乐 com.netease.cloudmusic",
+            None,
+        );
+        assert_eq!(clues.ecosystem, PlayerEcosystem::NetEase);
+        let origin_pairs = clues.origin_query_pairs();
+        assert_eq!(origin_pairs[0].0, "晴天 (Live) [无损]");
+        assert_eq!(origin_pairs[0].1, "周杰伦");
     }
 }

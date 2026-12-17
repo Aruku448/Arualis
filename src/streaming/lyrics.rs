@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
 
-use super::detective::{self, CandidateMeta, SourceId, TrackClues};
+use super::detective::{self, CandidateMeta, PlayerEcosystem, SourceId, TrackClues};
 
 /// A single timed word/syllable inside a lyric line (for YRC / TTML / Enhanced LRC).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,11 +222,25 @@ pub fn fetch_synced_lyrics_with_clues(
         .rsplit("/trackid/")
         .next()
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
-        .map(|s| s.to_string());
+        .map(|s| s.to_string())
+        .or_else(|| {
+            if clues.ecosystem == PlayerEcosystem::NetEase
+                && !mpris_url.is_empty()
+                && mpris_url.chars().all(|c| c.is_ascii_digit())
+            {
+                Some(mpris_url.to_string())
+            } else {
+                None
+            }
+        });
 
+    let same_origin_ea = matches!(
+        clues.ecosystem,
+        PlayerEcosystem::NetEase | PlayerEcosystem::Tencent
+    );
     let has_east_asian = clues.has_east_asian();
-    let wait_for_verbatim = if direct_ncm_id.is_some() {
-        Duration::from_millis(2600)
+    let wait_for_verbatim = if direct_ncm_id.is_some() || same_origin_ea {
+        Duration::from_millis(2800)
     } else {
         clues.lyric_grace_window()
     };
@@ -301,7 +315,12 @@ pub fn fetch_synced_lyrics_with_clues(
         (Some(vl), Some(gl)) => {
             let v_verbatim = vl.lines.iter().any(|l| !l.words.is_empty());
             let v_bilingual = vl.lines.iter().any(|l| l.translation.is_some());
-            if v_verbatim || (v_bilingual && (has_east_asian || clues.prefer_east_asian_sources())) {
+            // Same-origin rule: when listening to NetEase / Tencent players, prefer the
+            // same-ecosystem lyric source (exact audio-version timeline match) over LRCLIB!
+            if same_origin_ea
+                || v_verbatim
+                || (v_bilingual && (has_east_asian || clues.prefer_east_asian_sources()))
+            {
                 vl
             } else {
                 gl
@@ -534,7 +553,7 @@ fn search_netease_song_id(
     clues: &TrackClues,
     duration_sec: f64,
 ) -> Option<String> {
-    let query_pairs = clues.search_query_pairs();
+    let query_pairs = clues.origin_query_pairs();
     for (t, a) in query_pairs.iter().take(2) {
         let query = if a.is_empty() {
             t.clone()

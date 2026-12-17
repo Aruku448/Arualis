@@ -228,11 +228,14 @@ pub fn fetch_online_cover_with_clues(
     };
 
     let netease_first = clues.ecosystem == PlayerEcosystem::NetEase
-        || (clues.prefer_east_asian_sources() && clues.script_hint == ScriptHint::Chinese);
+        || (clues.ecosystem != PlayerEcosystem::AppleMusic
+            && clues.prefer_east_asian_sources()
+            && clues.script_hint == ScriptHint::Chinese);
 
     // 1. NetEase fast path for NetEase ecosystem & Chinese / ACG tracks
     if netease_first && detective::source_is_available(SourceId::NetEase) {
-        if let Some((sc, url)) = search_netease_cover(&agent, clues, &query_pairs, duration_sec) {
+        let ncm_pairs = clues.origin_query_pairs();
+        if let Some((sc, url)) = search_netease_cover(&agent, clues, &ncm_pairs, duration_sec) {
             consider(&mut best, sc, url);
         }
     }
@@ -283,7 +286,8 @@ pub fn fetch_online_cover_with_clues(
         && clues.prefer_east_asian_sources()
         && detective::source_is_available(SourceId::NetEase)
     {
-        if let Some((sc, url)) = search_netease_cover(&agent, clues, &query_pairs, duration_sec) {
+        let ncm_pairs = clues.origin_query_pairs();
+        if let Some((sc, url)) = search_netease_cover(&agent, clues, &ncm_pairs, duration_sec) {
             consider(&mut best, sc, url);
         }
     }
@@ -481,61 +485,71 @@ fn search_netease_cover(
     query_pairs: &[(String, String)],
     duration_sec: f64,
 ) -> Option<(i32, String)> {
-    let (t, a) = query_pairs.first()?;
-    let query = if a.is_empty() {
-        t.clone()
-    } else {
-        format!("{t} {a}")
-    };
-    let t0 = Instant::now();
-    let Ok(mut resp) = agent
-        .get("https://music.163.com/api/search/get/web")
-        .header("User-Agent", "Mozilla/5.0")
-        .header("Referer", "https://music.163.com/")
-        .query("s", &query)
-        .query("type", "1")
-        .query("limit", "6")
-        .call()
-    else {
-        detective::record_source_failure(SourceId::NetEase);
-        return None;
-    };
-    detective::record_source_success(SourceId::NetEase, t0.elapsed());
-    let body = resp.body_mut().read_to_string().ok()?;
-    let parsed: NcmCoverSearchResp = serde_json::from_str(&body).ok()?;
-    let songs = parsed.result?.songs;
     let mut best: Option<(i32, String)> = None;
-    for s in songs {
-        let Some(alb) = s.album else {
-            continue;
-        };
-        let Some(pic) = alb.pic_url.filter(|u| !u.is_empty()) else {
-            continue;
-        };
-        let artist_joined = s
-            .artists
-            .iter()
-            .filter_map(|ar| ar.name.as_deref())
-            .collect::<Vec<_>>()
-            .join(" / ");
-        let sc = detective::score_candidate(
-            clues,
-            &CandidateMeta {
-                title: s.name.as_deref().unwrap_or(""),
-                artist: &artist_joined,
-                album: alb.name.as_deref().unwrap_or(""),
-                duration_sec: s.duration.map(|ms| ms as f64 / 1000.0),
-                target_duration_sec: duration_sec,
-            },
-            true,
-        );
-        let hi_res = if pic.starts_with("http://") {
-            format!("https://{}?param=600y600", &pic[7..])
+    for (t, a) in query_pairs.iter().take(2) {
+        let query = if a.is_empty() {
+            t.clone()
         } else {
-            format!("{pic}?param=600y600")
+            format!("{t} {a}")
         };
-        if best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
-            best = Some((sc, hi_res));
+        let t0 = Instant::now();
+        let Ok(mut resp) = agent
+            .get("https://music.163.com/api/search/get/web")
+            .header("User-Agent", "Mozilla/5.0")
+            .header("Referer", "https://music.163.com/")
+            .query("s", &query)
+            .query("type", "1")
+            .query("limit", "6")
+            .call()
+        else {
+            detective::record_source_failure(SourceId::NetEase);
+            return best;
+        };
+        detective::record_source_success(SourceId::NetEase, t0.elapsed());
+        let Ok(body) = resp.body_mut().read_to_string() else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<NcmCoverSearchResp>(&body) else {
+            continue;
+        };
+        let Some(songs) = parsed.result.map(|r| r.songs) else {
+            continue;
+        };
+        for s in songs {
+            let Some(alb) = s.album else {
+                continue;
+            };
+            let Some(pic) = alb.pic_url.filter(|u| !u.is_empty()) else {
+                continue;
+            };
+            let artist_joined = s
+                .artists
+                .iter()
+                .filter_map(|ar| ar.name.as_deref())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let sc = detective::score_candidate(
+                clues,
+                &CandidateMeta {
+                    title: s.name.as_deref().unwrap_or(""),
+                    artist: &artist_joined,
+                    album: alb.name.as_deref().unwrap_or(""),
+                    duration_sec: s.duration.map(|ms| ms as f64 / 1000.0),
+                    target_duration_sec: duration_sec,
+                },
+                true,
+            );
+            let hi_res = if pic.starts_with("http://") {
+                format!("https://{}?param=600y600", &pic[7..])
+            } else {
+                format!("{pic}?param=600y600")
+            };
+            if best.as_ref().is_none_or(|(bs, _)| sc > *bs) {
+                best = Some((sc, hi_res));
+            }
+        }
+        if best.as_ref().is_some_and(|(s, _)| *s >= 60) {
+            break;
         }
     }
     best
