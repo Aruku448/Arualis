@@ -622,11 +622,28 @@ pub fn draw_hud(
         } else {
             Vec::new()
         };
-        let track = ctrl.playlist.get(ctrl.current_track).cloned();
-        let l_title = track.as_ref().map(|t| t.title.clone()).unwrap_or_default();
-        let l_artist = track.as_ref().map(|t| t.artist.clone()).unwrap_or_default();
+        let track = ctrl.active_track.clone();
+        let entry = ctrl.playlist.get(ctrl.current_track);
+        let l_title = track
+            .as_ref()
+            .map(|t| t.title.clone())
+            .or_else(|| entry.map(|e| e.title.clone()))
+            .unwrap_or_default();
+        let l_artist = if ctrl.loading_track && track.is_none() {
+            "正在解码...".to_string()
+        } else {
+            track
+                .as_ref()
+                .map(|t| t.artist.clone())
+                .or_else(|| entry.map(|e| e.artist.clone()))
+                .unwrap_or_default()
+        };
         let total = track.as_ref().map(|t| t.samples.len()).unwrap_or(0);
-        let sr = track.as_ref().map(|t| t.sample_rate).unwrap_or(48_000);
+        let sr = track
+            .as_ref()
+            .map(|t| t.sample_rate)
+            .or_else(|| entry.map(|e| e.sample_rate))
+            .unwrap_or(48_000);
         let smooth_pos = track.as_ref().map(|tr| {
             let base = ctrl.playhead_sample as f64 / tr.sample_rate.max(1) as f64;
             if ctrl.playing {
@@ -1308,13 +1325,17 @@ pub fn draw_hud(
             .min((screen.width() - 36.0).max(320.0))
             .round()
     };
+    let (safe_l, safe_t, safe_r, safe_b) = safe_area_insets(ctx);
+    let _ = safe_l;
     let (dock_x, dock_y, dock_border_anchor) = if is_compact {
         let x = ((screen.width() - dock_w) * 0.5).round();
-        let y = (screen.height() - dock_h - 16.0).round();
+        let y = (screen.height() - dock_h - 16.0_f32.max(safe_b + 8.0)).round();
         (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
     } else if is_short_landscape {
         let x = ((screen.width() - dock_w) * 0.5).round();
-        let y = (screen.height() - dock_h - 10.0).max(10.0).round();
+        let y = (screen.height() - dock_h - 10.0_f32.max(safe_b * 0.5 + 8.0))
+            .max(10.0_f32.max(safe_t * 0.5 + 6.0))
+            .round();
         (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
     } else {
         match scene.config.dock_position {
@@ -1434,7 +1455,7 @@ pub fn draw_hud(
                 if hud.drawer_open {
                     egui::Area::new(egui::Id::new("arualis_toast_pill"))
                         .order(egui::Order::Tooltip)
-                        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 34.0))
+                        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 34.0_f32.max(safe_t + 10.0)))
                 } else {
                     let y_off = -(screen.height() - dock_rect.top() + 14.0).max(28.0);
                     egui::Area::new(egui::Id::new("arualis_toast_pill"))
@@ -1949,17 +1970,24 @@ pub fn draw_hud(
     if da > 0.004 {
         let (drawer_rect, drawer_border_anchor, drawer_droplet_sz, drawer_radius) = if is_compact {
             // Mobile iOS-style Floating Bottom Sheet emerging from bottom screen edge!
-            let sheet_h = (screen.height() * 0.64).clamp(280.0, 560.0).min((screen.height() - 48.0).max(240.0)).round();
+            let bot_pad = 12.0_f32.max(safe_b + 6.0);
+            let top_pad = 20.0_f32.max(safe_t + 12.0);
+            let sheet_h = (screen.height() * 0.64)
+                .clamp(280.0, 560.0)
+                .min((screen.height() - top_pad - bot_pad).max(220.0))
+                .round();
             let sheet_x = ((screen.width() - drawer_w) * 0.5).round();
-            let sheet_y = (screen.height() - sheet_h - 12.0).max(20.0).round();
+            let sheet_y = (screen.height() - sheet_h - bot_pad).max(top_pad).round();
             let r = Rect::from_min_size(Pos2::new(sheet_x, sheet_y), Vec2::new(drawer_w, sheet_h));
             (r, Pos2::new(r.center().x, screen.bottom() + 10.0), Vec2::new(64.0, 36.0), 28.0_f32)
         } else if is_short_landscape {
             // Mobile landscape: full-height right-side Floating Control Center (bottom dock yields cleanly)
-            let pad = 12.0_f32;
-            let drawer_h = (screen.height() - pad * 2.0).max(180.0).round();
-            let drawer_x = (screen.width() - drawer_w - pad).max(pad).round();
-            let r = Rect::from_min_size(Pos2::new(drawer_x, pad), Vec2::new(drawer_w, drawer_h));
+            let pad_r = 12.0_f32.max(safe_r + 6.0);
+            let pad_t = 12.0_f32.max(safe_t * 0.5 + 6.0);
+            let pad_b = 12.0_f32.max(safe_b * 0.5 + 6.0);
+            let drawer_h = (screen.height() - pad_t - pad_b).max(180.0).round();
+            let drawer_x = (screen.width() - drawer_w - pad_r).max(12.0).round();
+            let r = Rect::from_min_size(Pos2::new(drawer_x, pad_t), Vec2::new(drawer_w, drawer_h));
             (r, Pos2::new(screen.right() + 10.0, r.center().y), Vec2::new(32.0, 60.0), 22.0_f32)
         } else {
             let top_bound = if scene.config.dock_position == DockPosition::TopCenter {
@@ -2151,6 +2179,20 @@ pub fn draw_hud(
                                                         crate::android_bridge::request_open_audio_files();
                                                     }
                                                 }
+                                                if playlist_len > 0 {
+                                                    let clear_btn = egui::Button::new(
+                                                        RichText::new("清空")
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgba_unmultiplied(210, 218, 232, (da * 215.0) as u8)),
+                                                    )
+                                                    .fill(Color32::from_rgba_unmultiplied(112, 120, 140, (da * 36.0) as u8))
+                                                    .stroke(Stroke::NONE)
+                                                    .corner_radius(CornerRadius::same(13));
+                                                    if ui.add(clear_btn).clicked() {
+                                                        audio.clear_playlist();
+                                                        hud.status_toast = Some("已清空本地播放队列".into());
+                                                    }
+                                                }
                                             });
                                         });
                                     });
@@ -2226,12 +2268,7 @@ pub fn draw_hud(
                                         );
                                         if row_resp.clicked() {
                                             streaming.disable_loopback();
-                                            let mut ctrl = audio.lock_control();
-                                            ctrl.current_track = idx;
-                                            ctrl.playhead_sample = 0;
-                                            ctrl.pending_seek = Some(0);
-                                            ctrl.playing = true;
-                                            ctrl.track_changed = true;
+                                            audio.select_track(idx);
                                         }
                                     }
                                 }
@@ -2265,31 +2302,48 @@ pub fn draw_hud(
     }
 
     if let Some(paths) = open_files {
-        for p in paths {
+        if !paths.is_empty() {
             streaming.disable_loopback();
-            match audio.load_file(&p) {
-                Ok((title, sr)) => {
-                    hud.status_toast =
-                        Some(format!("已加载: {title} ({:.1} kHz)", sr as f32 / 1000.0))
-                }
-                Err(e) => hud.status_toast = Some(format!("加载失败: {e}")),
+            let (added, err) = audio.enqueue_files(&paths);
+            if added > 0 {
+                hud.status_toast = Some(format!("已加入 {added} 首本地曲目，正在解码播放"));
+            } else if let Some(e) = err {
+                hud.status_toast = Some(format!("加载失败: {e}"));
             }
         }
     }
 }
 
-pub fn switch_track(audio: &AudioEngine, delta: i32) {
-    let mut ctrl = audio.lock_control();
-    if ctrl.playlist.is_empty() {
-        return;
+/// Logical-point display cutout & system bar safe-area insets: `(left, top, right, bottom)`.
+pub(crate) fn safe_area_insets(ctx: &egui::Context) -> (f32, f32, f32, f32) {
+    #[cfg(target_os = "android")]
+    {
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let px = crate::android_bridge::window_insets_px();
+        (
+            (px[0] / ppp).clamp(0.0, 96.0),
+            (px[1] / ppp).clamp(0.0, 96.0),
+            (px[2] / ppp).clamp(0.0, 96.0),
+            (px[3] / ppp).clamp(0.0, 96.0),
+        )
     }
-    let len = ctrl.playlist.len() as i32;
-    let next = (ctrl.current_track as i32 + delta).rem_euclid(len) as usize;
-    ctrl.current_track = next;
-    ctrl.playhead_sample = 0;
-    ctrl.pending_seek = Some(0);
-    ctrl.playing = true;
-    ctrl.track_changed = true;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = ctx;
+        (0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+pub fn switch_track(audio: &AudioEngine, delta: i32) {
+    let next = {
+        let ctrl = audio.lock_control();
+        if ctrl.playlist.is_empty() {
+            return;
+        }
+        let len = ctrl.playlist.len() as i32;
+        (ctrl.current_track as i32 + delta).rem_euclid(len) as usize
+    };
+    audio.select_track(next);
 }
 
 fn smoothstep_unit(x: f32) -> f32 {

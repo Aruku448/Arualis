@@ -443,16 +443,38 @@ impl ApplicationHandler for App {
             }
             }
             WindowEvent::RedrawRequested => {
+                if let Some(err) = self.audio.poll_auto_advance() {
+                    self.hud.status_toast = Some(format!("解码失败: {err}"));
+                }
+
                 #[cfg(target_os = "android")]
-                for p in android_bridge::drain_picked_files() {
-                    self.streaming.disable_loopback();
-                    match self.audio.load_file(&p) {
-                        Ok((title, sr)) => {
-                            self.hud.status_toast =
-                                Some(format!("已加载: {title} ({:.1} kHz)", sr as f32 / 1000.0));
+                {
+                    let picked = android_bridge::drain_picked_files();
+                    if !picked.is_empty() {
+                        self.streaming.disable_loopback();
+                        let (added, err) = self.audio.enqueue_files(&picked);
+                        if added > 0 {
+                            self.hud.status_toast = Some(format!("已加入 {added} 首本地曲目，正在解码播放"));
+                        } else if let Some(e) = err {
+                            self.hud.status_toast = Some(format!("导入失败: {e}"));
                         }
-                        Err(e) => {
-                            self.hud.status_toast = Some(format!("加载失败: {e}"));
+                    }
+                    for act in android_bridge::drain_local_media_actions() {
+                        match act.as_str() {
+                            "play" => {
+                                self.audio.ensure_output_stream();
+                                self.audio.lock_control().playing = true;
+                            }
+                            "pause" | "stop" => {
+                                self.audio.lock_control().playing = false;
+                            }
+                            "toggle" => {
+                                let mut ctrl = self.audio.lock_control();
+                                ctrl.playing = !ctrl.playing;
+                            }
+                            "next" => ui::switch_track(&self.audio, 1),
+                            "prev" => ui::switch_track(&self.audio, -1),
+                            _ => {}
                         }
                     }
                 }
@@ -465,7 +487,7 @@ impl ApplicationHandler for App {
                 // Sync DSP config to streaming loopback capture & detect active local track changes
                 let (cur_dsp, local_track_opt, local_pos_smooth) = {
                     let ctrl = self.audio.lock_control();
-                    let tr = ctrl.playlist.get(ctrl.current_track).cloned();
+                    let tr = ctrl.active_track.clone();
                     let pos = tr.as_ref().map(|t| {
                         let base = ctrl.playhead_sample as f64 / t.sample_rate.max(1) as f64;
                         if ctrl.playing {
@@ -486,6 +508,22 @@ impl ApplicationHandler for App {
                             self.last_local_track_ptr = ptr;
                             self.streaming.resolve_local_track(tr);
                         }
+                    }
+                }
+
+                #[cfg(target_os = "android")]
+                {
+                    let local_playing = !self.streaming.loopback_active
+                        && self.audio.lock_control().playing;
+                    if let Some(ref tr) = local_track_opt {
+                        android_bridge::sync_local_playback_notification(
+                            !self.streaming.loopback_active,
+                            local_playing,
+                            &tr.title,
+                            &tr.artist,
+                        );
+                    } else {
+                        android_bridge::sync_local_playback_notification(false, false, "", "");
                     }
                 }
 

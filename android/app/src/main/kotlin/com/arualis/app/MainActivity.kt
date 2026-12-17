@@ -24,6 +24,7 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -61,8 +62,20 @@ class MainActivity : GameActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyImmersiveMode()
+        registerWindowInsetsWatcher()
         syncNotificationListenerPermission()
         registerAudioDeviceWatcher()
+    }
+
+    private fun registerWindowInsetsWatcher() {
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, insets ->
+            val safe = insets.getInsetsIgnoringVisibility(
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemBars()
+            )
+            NativeBridge.nativeOnWindowInsets(safe.left, safe.top, safe.right, safe.bottom)
+            ViewCompat.onApplyWindowInsets(view, insets)
+        }
+        ViewCompat.requestApplyInsets(window.decorView)
     }
 
     override fun onResume() {
@@ -502,6 +515,35 @@ class MainActivity : GameActivity() {
             }
             if (importedPaths.isNotEmpty()) {
                 NativeBridge.nativeOnFilesPicked(importedPaths.toTypedArray())
+            }
+        }
+    }
+
+    @Suppress("unused")
+    fun updateLocalPlaybackNotification(
+        active: Boolean,
+        playing: Boolean,
+        title: String,
+        artist: String
+    ) {
+        runOnUiThread {
+            try {
+                if (!active) {
+                    val stopIntent = Intent(this, LocalPlaybackService::class.java).apply {
+                        action = LocalPlaybackService.ACTION_STOP
+                    }
+                    stopService(stopIntent)
+                    return@runOnUiThread
+                }
+                val svc = Intent(this, LocalPlaybackService::class.java).apply {
+                    action = LocalPlaybackService.ACTION_UPDATE
+                    putExtra(LocalPlaybackService.EXTRA_PLAYING, playing)
+                    putExtra(LocalPlaybackService.EXTRA_TITLE, title)
+                    putExtra(LocalPlaybackService.EXTRA_ARTIST, artist)
+                }
+                ContextCompat.startForegroundService(this, svc)
+            } catch (e: Exception) {
+                Log.w(TAG, "updateLocalPlaybackNotification failed: ${e.message}")
             }
         }
     }

@@ -1,6 +1,7 @@
 pub mod decoder;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -11,7 +12,7 @@ use crate::dsp::{
     AudioFrameMetrics, BeatDetector, CenterVocalDetector, PrismatonConfig, PrismatonDsp,
     SpectrumBridge, CANONICAL_SAMPLE_RATE,
 };
-pub use decoder::{load_audio_file, DecodedTrack};
+pub use decoder::{load_audio_file, probe_track_meta, DecodedTrack, TrackEntry};
 
 /// Loop modes mirroring `ELiveMusicPlayerLoopType` (§5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +47,11 @@ pub struct SharedAudioControl {
     pub volume: f32,
     pub loop_mode: LoopMode,
     pub dsp_config: PrismatonConfig,
-    pub playlist: Vec<Arc<DecodedTrack>>,
+    pub playlist: Vec<TrackEntry>,
+    pub active_track: Option<Arc<DecodedTrack>>,
+    pub loading_track: bool,
+    pub last_decode_error: Option<String>,
+    pub pending_auto_advance: Option<usize>,
     pub current_track: usize,
     pub playhead_sample: usize,
     pub playhead_updated_at: Instant,
@@ -67,6 +72,10 @@ impl Default for SharedAudioControl {
             loop_mode: LoopMode::AllLoop,
             dsp_config: PrismatonConfig::default(),
             playlist: Vec::new(),
+            active_track: None,
+            loading_track: false,
+            last_decode_error: None,
+            pending_auto_advance: None,
             current_track: 0,
             playhead_sample: 0,
             playhead_updated_at: Instant::now(),
@@ -86,6 +95,7 @@ pub struct AudioEngine {
     pub bridge: Arc<SpectrumBridge>,
     pub control: Arc<Mutex<SharedAudioControl>>,
     stream: Mutex<Option<Stream>>,
+    decode_gen: Arc<AtomicU64>,
     pub error_message: Option<String>,
 }
 
@@ -100,6 +110,7 @@ impl AudioEngine {
             bridge,
             control,
             stream: Mutex::new(None),
+            decode_gen: Arc::new(AtomicU64::new(0)),
             error_message: None,
         }
     }
@@ -163,18 +174,166 @@ impl AudioEngine {
 
     pub fn load_file(&self, path: &Path) -> Result<(String, u32), String> {
         self.ensure_output_stream();
+        self.decode_gen.fetch_add(1, Ordering::AcqRel);
         let track = Arc::new(load_audio_file(path)?);
         let title = track.title.clone();
         let sr = track.sample_rate;
+        let entry = TrackEntry {
+            path: path.to_path_buf(),
+            title: title.clone(),
+            artist: track.artist.clone(),
+            sample_rate: sr,
+        };
         let mut ctrl = self.lock_control();
-        ctrl.playlist.push(track);
-        ctrl.current_track = ctrl.playlist.len() - 1;
+        let idx = if let Some(existing) = ctrl.playlist.iter().position(|e| e.path == path) {
+            ctrl.playlist[existing] = entry;
+            existing
+        } else {
+            ctrl.playlist.push(entry);
+            ctrl.playlist.len() - 1
+        };
+        ctrl.current_track = idx;
+        ctrl.active_track = Some(track);
+        ctrl.loading_track = false;
+        ctrl.pending_auto_advance = None;
         ctrl.playhead_sample = 0;
         ctrl.playhead_updated_at = Instant::now();
         ctrl.pending_seek = Some(0);
         ctrl.playing = true;
         ctrl.track_changed = true;
         Ok((title, sr))
+    }
+
+    /// Fast metadata-only batch import (zero PCM memory for queued tracks).
+    /// Automatically starts decoding & playing the first newly added track in the background.
+    pub fn enqueue_files(&self, paths: &[PathBuf]) -> (usize, Option<String>) {
+        let mut added = 0usize;
+        let mut first_target: Option<usize> = None;
+        let mut first_err: Option<String> = None;
+
+        for p in paths {
+            match probe_track_meta(p) {
+                Ok(entry) => {
+                    let mut ctrl = self.lock_control();
+                    let idx = if let Some(existing) =
+                        ctrl.playlist.iter().position(|e| e.path == entry.path)
+                    {
+                        existing
+                    } else {
+                        ctrl.playlist.push(entry);
+                        added += 1;
+                        ctrl.playlist.len() - 1
+                    };
+                    if first_target.is_none() {
+                        first_target = Some(idx);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+
+        if let Some(idx) = first_target {
+            self.select_track(idx);
+        }
+        (added, first_err)
+    }
+
+    /// Lazily decode only the selected track on a background thread, freeing previous PCM memory.
+    pub fn select_track(&self, idx: usize) {
+        self.ensure_output_stream();
+        let gen = self.decode_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let path = {
+            let mut ctrl = self.lock_control();
+            let Some(entry) = ctrl.playlist.get(idx).cloned() else {
+                return;
+            };
+            ctrl.current_track = idx;
+            ctrl.pending_auto_advance = None;
+            if ctrl
+                .active_track
+                .as_ref()
+                .and_then(|t| t.source_path.as_ref())
+                == Some(&entry.path)
+            {
+                ctrl.playhead_sample = 0;
+                ctrl.playhead_updated_at = Instant::now();
+                ctrl.pending_seek = Some(0);
+                ctrl.playing = true;
+                ctrl.loading_track = false;
+                ctrl.track_changed = true;
+                return;
+            }
+            ctrl.active_track = None;
+            ctrl.playhead_sample = 0;
+            ctrl.pending_seek = Some(0);
+            ctrl.playing = false;
+            ctrl.loading_track = true;
+            ctrl.track_changed = true;
+            entry.path
+        };
+
+        let control = Arc::clone(&self.control);
+        let decode_gen = Arc::clone(&self.decode_gen);
+        let _ = std::thread::Builder::new()
+            .name("arualis-decode".into())
+            .spawn(move || match load_audio_file(&path) {
+                Ok(decoded) => {
+                    if decode_gen.load(Ordering::Acquire) != gen {
+                        return;
+                    }
+                    let track = Arc::new(decoded);
+                    let mut ctrl = control.lock().unwrap_or_else(|e| e.into_inner());
+                    if decode_gen.load(Ordering::Acquire) != gen {
+                        return;
+                    }
+                    ctrl.active_track = Some(track);
+                    ctrl.loading_track = false;
+                    ctrl.playhead_sample = 0;
+                    ctrl.playhead_updated_at = Instant::now();
+                    ctrl.pending_seek = Some(0);
+                    ctrl.playing = true;
+                    ctrl.track_changed = true;
+                }
+                Err(err) => {
+                    if decode_gen.load(Ordering::Acquire) != gen {
+                        return;
+                    }
+                    let mut ctrl = control.lock().unwrap_or_else(|e| e.into_inner());
+                    ctrl.loading_track = false;
+                    ctrl.last_decode_error = Some(err);
+                }
+            });
+    }
+
+    /// Poll auto-advance requests raised by the audio callback thread and surface decode errors.
+    pub fn poll_auto_advance(&self) -> Option<String> {
+        let (next_idx, err) = {
+            let mut ctrl = self.lock_control();
+            (ctrl.pending_auto_advance.take(), ctrl.last_decode_error.take())
+        };
+        if let Some(idx) = next_idx {
+            self.select_track(idx);
+        }
+        err
+    }
+
+    /// Clear all queued local tracks and free active PCM memory.
+    pub fn clear_playlist(&self) {
+        self.decode_gen.fetch_add(1, Ordering::AcqRel);
+        let mut ctrl = self.lock_control();
+        ctrl.playlist.clear();
+        ctrl.active_track = None;
+        ctrl.current_track = 0;
+        ctrl.playhead_sample = 0;
+        ctrl.pending_seek = Some(0);
+        ctrl.pending_auto_advance = None;
+        ctrl.loading_track = false;
+        ctrl.playing = false;
+        ctrl.track_changed = true;
     }
 
     fn start_cpal_stream(
@@ -322,7 +481,7 @@ impl AudioCallbackProcessor {
 
             if ctrl.track_changed {
                 ctrl.track_changed = false;
-                self.current_track = ctrl.playlist.get(ctrl.current_track).cloned();
+                self.current_track = ctrl.active_track.clone();
                 self.playhead = ctrl.playhead_sample;
                 self.dsp.reset();
                 self.beat.reset();
@@ -353,17 +512,22 @@ impl AudioCallbackProcessor {
                     ctrl.playhead_sample = 0;
                 }
                 LoopMode::AllLoop => {
-                    ctrl.current_track = (ctrl.current_track + 1) % ctrl.playlist.len();
-                    self.current_track = ctrl.playlist.get(ctrl.current_track).cloned();
-                    self.playhead = 0;
-                    ctrl.playhead_sample = 0;
+                    if ctrl.playlist.len() <= 1 {
+                        self.playhead = 0;
+                        ctrl.playhead_sample = 0;
+                    } else {
+                        let next = (ctrl.current_track + 1) % ctrl.playlist.len();
+                        ctrl.pending_auto_advance = Some(next);
+                        self.playing = false;
+                        ctrl.playing = false;
+                    }
                 }
                 LoopMode::NoneLoop => {
                     if ctrl.current_track + 1 < ctrl.playlist.len() {
-                        ctrl.current_track += 1;
-                        self.current_track = ctrl.playlist.get(ctrl.current_track).cloned();
-                        self.playhead = 0;
-                        ctrl.playhead_sample = 0;
+                        let next = ctrl.current_track + 1;
+                        ctrl.pending_auto_advance = Some(next);
+                        self.playing = false;
+                        ctrl.playing = false;
                     } else {
                         self.playing = false;
                         ctrl.playing = false;

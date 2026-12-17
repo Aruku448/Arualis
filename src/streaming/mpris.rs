@@ -551,22 +551,12 @@ mod windows_smtc {
                                 .arg(&target)
                                 .spawn();
                         } else {
-                            // Classic Win32 desktop app (e.g., cloudmusic.exe, QQMusic.exe, chrome.exe)
-                            let stem = std::path::Path::new(trimmed)
-                                .file_stem()
+                            // Classic Win32 desktop app: native EnumWindows + SetForegroundWindow (< 1 ms, zero child process!)
+                            let exe_name = std::path::Path::new(trimmed)
+                                .file_name()
                                 .and_then(|s| s.to_str())
-                                .unwrap_or(trimmed)
-                                .replace('\'', "");
-                            if !stem.is_empty() {
-                                let ps = format!(
-                                    "Add-Type -Name W -Namespace N -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int n); [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h);'; \
-                                     $p = Get-Process -Name '{stem}' -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne 0 }} | Select-Object -First 1; \
-                                     if ($p) {{ [N.W]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; [N.W]::SetForegroundWindow($p.MainWindowHandle) | Out-Null }}"
-                                );
-                                let _ = std::process::Command::new("powershell")
-                                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-                                    .spawn();
-                            }
+                                .unwrap_or(trimmed);
+                            raise_win32_process_window(exe_name);
                         }
                     }
                 }
@@ -617,6 +607,93 @@ mod windows_smtc {
                 }
             }
             self.manager.GetCurrentSession().ok()
+        }
+    }
+
+    fn raise_win32_process_window(target_exe: &str) {
+        use std::collections::HashSet;
+        use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+            ShowWindow, SW_RESTORE, SW_SHOW,
+        };
+
+        let target_lower = target_exe.trim().to_ascii_lowercase();
+        let target_with_exe = if target_lower.ends_with(".exe") {
+            target_lower.clone()
+        } else {
+            format!("{target_lower}.exe")
+        };
+
+        let mut pids: HashSet<u32> = HashSet::new();
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return;
+            };
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end])
+                        .to_ascii_lowercase();
+                    if name == target_lower || name == target_with_exe {
+                        pids.insert(entry.th32ProcessID);
+                    }
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        if pids.is_empty() {
+            return;
+        }
+
+        struct SearchCtx<'a> {
+            pids: &'a HashSet<u32>,
+            found: HWND,
+        }
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut SearchCtx<'_>);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if ctx.pids.contains(&pid) {
+                ctx.found = hwnd;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = SearchCtx {
+            pids: &pids,
+            found: HWND::default(),
+        };
+        unsafe {
+            let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+            if !ctx.found.0.is_null() {
+                let cmd = if IsIconic(ctx.found).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                };
+                let _ = ShowWindow(ctx.found, cmd);
+                let _ = SetForegroundWindow(ctx.found);
+            }
         }
     }
 

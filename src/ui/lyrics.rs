@@ -218,21 +218,24 @@ impl AmllLyricsRenderer {
         self.interlude_scale = self.interlude_scale.clamp(0.0, 1.15);
 
         let screen = ctx.screen_rect();
+        let (safe_l, safe_t, safe_r, _safe_b) = super::safe_area_insets(ctx);
         let is_portrait = screen.height() > screen.width() * 1.15;
         let is_short_landscape = !is_portrait && screen.height() < 480.0;
 
         let (stage_w, stage_top, stage_h, anchor_ratio) = if is_portrait {
             // Portrait mobile: generous vertical stage in the open upper sky, clear of notch/status bar
-            let w = (avail_width - 36.0).clamp(220.0, 560.0);
-            let top = (screen.height() * 0.13).clamp(78.0, 140.0) + stage_y_offset;
+            let usable_w = (avail_width - safe_l - safe_r).max(220.0);
+            let w = (usable_w - 36.0).clamp(220.0, 560.0);
+            let top = (screen.height() * 0.13).clamp(78.0, 140.0).max(safe_t + 18.0) + stage_y_offset;
             let h = (screen.height() * 0.36).clamp(260.0, 380.0);
             (w, top, h, 0.42_f32)
         } else if is_short_landscape {
             // Landscape mobile: compact vertical stage above the bottom dock so lyrics never overlap controls
-            let w = (avail_width * 0.86)
+            let usable_w = (avail_width - safe_l - safe_r).max(240.0);
+            let w = (usable_w * 0.86)
                 .clamp(280.0, 760.0)
-                .min((avail_width - 28.0).max(240.0));
-            let top = (screen.height() * 0.05).clamp(16.0, 42.0) + stage_y_offset;
+                .min((usable_w - 28.0).max(240.0));
+            let top = (screen.height() * 0.05).clamp(16.0, 42.0).max(safe_t + 8.0) + stage_y_offset;
             let h = (screen.height() * 0.52).clamp(150.0, 220.0);
             (w, top, h, 0.42_f32)
         } else {
@@ -242,8 +245,9 @@ impl AmllLyricsRenderer {
             let top = (screen.height() * 0.08).clamp(48.0, 96.0) + stage_y_offset;
             (w, top, 256.0_f32, 106.0 / 256.0)
         };
+        let stage_x = safe_l + ((avail_width - safe_l - safe_r) - stage_w) * 0.5;
         let stage_rect = Rect::from_min_size(
-            Pos2::new((avail_width - stage_w) * 0.5, stage_top),
+            Pos2::new(stage_x.max(8.0), stage_top),
             Vec2::new(stage_w, stage_h),
         );
 
@@ -257,13 +261,27 @@ impl AmllLyricsRenderer {
         } else {
             1.0
         };
+        let max_line_w = (stage_w - 28.0).max(200.0);
+        let narrow_wrap_eligible = max_line_w < 460.0;
         let anchor_idx = active.unwrap_or(0);
+        // Fast visual-width estimate so `line_height` reserves extra vertical breathing room
+        // for ultra-long lines that wrap into 2 centered rows on narrow/portrait screens.
+        let est_wraps = |text: &str| -> bool {
+            if !narrow_wrap_eligible {
+                return false;
+            }
+            let est_w = visual_weight(text) * 14.5 * line_scale_hint;
+            est_w > max_line_w * 1.12 && split_text_balanced(text).is_some()
+        };
         let line_height = |i: usize| -> f32 {
-            let base = if show_translation && lyrics.lines[i].translation.is_some() {
+            let mut base = if show_translation && lyrics.lines[i].translation.is_some() {
                 68.0
             } else {
                 46.0
             };
+            if est_wraps(&lyrics.lines[i].text) {
+                base += 28.0;
+            }
             base * line_scale_hint
         };
 
@@ -329,7 +347,6 @@ impl AmllLyricsRenderer {
         ));
         let painter = painter.with_clip_rect(stage_rect);
 
-        let max_line_w = (stage_w - 28.0).max(200.0);
         let lo = anchor_idx.saturating_sub(2);
         let hi = (anchor_idx + 4).min(lyrics.lines.len());
         for i in lo..hi {
@@ -355,27 +372,72 @@ impl AmllLyricsRenderer {
                 .size()
                 .x
                 * sp.scale;
-            let main_fit = if raw_main_w > max_line_w {
+            let wrapped_pair = if narrow_wrap_eligible && raw_main_w > max_line_w * 1.15 {
+                split_text_balanced(&line.text)
+            } else {
+                None
+            };
+            let main_fit = if let Some((top_s, bot_s)) = wrapped_pair {
+                let w1 = painter
+                    .layout_no_wrap(top_s.to_string(), main_font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+                    * sp.scale;
+                let w2 = painter
+                    .layout_no_wrap(bot_s.to_string(), main_font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+                    * sp.scale;
+                let max_half = w1.max(w2);
+                if max_half > max_line_w {
+                    (max_line_w / max_half).clamp(0.58, 1.0)
+                } else {
+                    1.0
+                }
+            } else if raw_main_w > max_line_w {
                 (max_line_w / raw_main_w).clamp(0.52, 1.0)
             } else {
                 1.0
             };
             let eff_scale = sp.scale * main_fit;
+            let row_gap = 33.0 * line_scale_hint * eff_scale.max(0.70);
+            let mut did_wrap_two_rows = wrapped_pair.is_some();
 
             if is_active {
                 if !verbatim_enabled {
                     // Clean full-line luminous Apple Music highlight (no per-word sweep)
-                    draw_full_active_line(
-                        &painter,
-                        Pos2::new(center_x, sp.y),
-                        &line.text,
-                        &main_font,
-                        eff_scale,
-                        alpha,
-                        accent_rgb,
-                    );
+                    if let Some((top_s, bot_s)) = wrapped_pair {
+                        draw_full_active_line(
+                            &painter,
+                            Pos2::new(center_x, sp.y - row_gap * 0.5),
+                            top_s,
+                            &main_font,
+                            eff_scale,
+                            alpha,
+                            accent_rgb,
+                        );
+                        draw_full_active_line(
+                            &painter,
+                            Pos2::new(center_x, sp.y + row_gap * 0.5),
+                            bot_s,
+                            &main_font,
+                            eff_scale,
+                            alpha,
+                            accent_rgb,
+                        );
+                    } else {
+                        draw_full_active_line(
+                            &painter,
+                            Pos2::new(center_x, sp.y),
+                            &line.text,
+                            &main_font,
+                            eff_scale,
+                            alpha,
+                            accent_rgb,
+                        );
+                    }
                 } else if !line.words.is_empty() {
-                    draw_verbatim_line(
+                    did_wrap_two_rows = draw_verbatim_line(
                         &painter,
                         stage_rect,
                         center_x,
@@ -391,7 +453,7 @@ impl AmllLyricsRenderer {
                 } else if !self.synth_tokens.is_empty() {
                     // Audio-driven pseudo-verbatim syllables for plain LRC:
                     // rides live BPM + vocal presence energy with per-syllable float-up & sweep!
-                    draw_pseudo_verbatim_line(
+                    did_wrap_two_rows = draw_pseudo_verbatim_line(
                         &painter,
                         stage_rect,
                         center_x,
@@ -408,37 +470,95 @@ impl AmllLyricsRenderer {
                 } else {
                     let dur = (line.end_sec - line.time_sec).max(0.6);
                     let line_p = ((pos_sec - line.time_sec) / dur).clamp(0.0, 1.0) as f32;
-                    draw_swept_line(
-                        &painter,
-                        stage_rect,
-                        center_x,
-                        sp.y,
-                        &line.text,
-                        &main_font,
-                        eff_scale,
-                        line_p,
-                        alpha,
-                        accent_rgb,
-                    );
+                    if let Some((top_s, bot_s)) = wrapped_pair {
+                        let w1 = visual_weight(top_s).max(1.0);
+                        let w2 = visual_weight(bot_s).max(1.0);
+                        let split_f = (w1 / (w1 + w2)).clamp(0.25, 0.75);
+                        let p1 = (line_p / split_f).clamp(0.0, 1.0);
+                        let p2 = ((line_p - split_f) / (1.0 - split_f)).clamp(0.0, 1.0);
+                        draw_swept_line(
+                            &painter,
+                            stage_rect,
+                            center_x,
+                            sp.y - row_gap * 0.5,
+                            top_s,
+                            &main_font,
+                            eff_scale,
+                            p1,
+                            alpha,
+                            accent_rgb,
+                        );
+                        draw_swept_line(
+                            &painter,
+                            stage_rect,
+                            center_x,
+                            sp.y + row_gap * 0.5,
+                            bot_s,
+                            &main_font,
+                            eff_scale,
+                            p2,
+                            alpha,
+                            accent_rgb,
+                        );
+                    } else {
+                        draw_swept_line(
+                            &painter,
+                            stage_rect,
+                            center_x,
+                            sp.y,
+                            &line.text,
+                            &main_font,
+                            eff_scale,
+                            line_p,
+                            alpha,
+                            accent_rgb,
+                        );
+                    }
                 }
             } else {
-                // Inactive neighbor line with 4-tap radial optical distance-blur bokeh + GPU scale!
-                draw_blurred_text(
-                    &painter,
-                    Pos2::new(center_x, sp.y),
-                    &line.text,
-                    main_font,
-                    eff_scale,
-                    alpha,
-                    sp.blur,
-                );
+                // Inactive neighbor line with unified dual-ring optical distance-blur bokeh + GPU scale!
+                if let Some((top_s, bot_s)) = wrapped_pair {
+                    draw_blurred_text(
+                        &painter,
+                        Pos2::new(center_x, sp.y - row_gap * 0.5),
+                        top_s,
+                        main_font.clone(),
+                        eff_scale,
+                        alpha,
+                        sp.blur,
+                    );
+                    draw_blurred_text(
+                        &painter,
+                        Pos2::new(center_x, sp.y + row_gap * 0.5),
+                        bot_s,
+                        main_font,
+                        eff_scale,
+                        alpha,
+                        sp.blur,
+                    );
+                } else {
+                    draw_blurred_text(
+                        &painter,
+                        Pos2::new(center_x, sp.y),
+                        &line.text,
+                        main_font,
+                        eff_scale,
+                        alpha,
+                        sp.blur,
+                    );
+                }
             }
 
             // Bilingual translation sub-line (`tlyric` / TTML `x-translation`) — fixed 16pt + GPU auto-fit!
             if show_translation {
                 if let Some(ref tr) = line.translation {
                     let tr_alpha = alpha * if is_active { 0.78 } else { 0.48 };
-                    let tr_pos = Pos2::new(center_x, sp.y + 28.0 * eff_scale.max(0.72));
+                    let tr_offset = if did_wrap_two_rows {
+                        row_gap * 0.5 + 26.0 * eff_scale.max(0.72)
+                    } else {
+                        28.0 * eff_scale.max(0.72)
+                    };
+                    let tr_pos = Pos2::new(center_x, sp.y + tr_offset);
                     let tr_font = FontId::new(16.0, FontFamily::Proportional);
                     let raw_tr_w = painter
                         .layout_no_wrap(tr.clone(), tr_font.clone(), Color32::WHITE)
@@ -507,6 +627,7 @@ impl AmllLyricsRenderer {
 }
 
 /// Draw a word-by-word timed line with true left-to-right clipped sweep + elastic float-up & scale pop!
+/// Returns `true` if wrapped into 2 centered rows on narrow/portrait screens.
 #[allow(clippy::too_many_arguments)]
 fn draw_verbatim_line(
     painter: &egui::Painter,
@@ -520,7 +641,7 @@ fn draw_verbatim_line(
     scale: f32,
     line_alpha: f32,
     accent_rgb: [f32; 3],
-) {
+) -> bool {
     let mut widths = Vec::with_capacity(line.words.len());
     let mut total_w = 0.0_f32;
     for w in &line.words {
@@ -530,110 +651,141 @@ fn draw_verbatim_line(
         total_w += ww;
     }
 
-    // Smoothly auto-fit ultra-long verbatim lines so characters NEVER clip while keeping per-word animation!
-    let fit = if total_w > max_width {
-        (max_width / total_w).clamp(0.52, 1.0)
+    let split_at = if max_width < 460.0 && total_w > max_width * 1.15 && line.words.len() >= 2 {
+        find_token_split_index(&widths, |idx| {
+            line.words[idx].text.trim().is_empty()
+                || line.words[idx].text.ends_with(' ')
+                || line.words[idx].text.ends_with('\u{3000}')
+        })
     } else {
-        1.0
+        None
     };
+
+    let (rows, fit) = if let Some(k) = split_at {
+        let w1: f32 = widths[..k].iter().sum();
+        let w2: f32 = widths[k..].iter().sum();
+        let max_row = w1.max(w2);
+        let fit = if max_row > max_width {
+            (max_width / max_row).clamp(0.58, 1.0)
+        } else {
+            1.0
+        };
+        let row_gap = 33.0 * (scale * fit).max(0.70);
+        (
+            vec![
+                (0..k, w1 * fit, y - row_gap * 0.5),
+                (k..line.words.len(), w2 * fit, y + row_gap * 0.5),
+            ],
+            fit,
+        )
+    } else {
+        let fit = if total_w > max_width {
+            (max_width / total_w).clamp(0.52, 1.0)
+        } else {
+            1.0
+        };
+        (vec![(0..line.words.len(), total_w * fit, y)], fit)
+    };
+
     let scale = scale * fit;
-    total_w *= fit;
     for w in &mut widths {
         *w *= fit;
     }
 
-    let mut cur_x = center_x - total_w * 0.5;
-    for (w, &ww) in line.words.iter().zip(widths.iter()) {
-        let dur = (w.end_sec - w.start_sec).max(0.06);
-        let wp = ((pos_sec - w.start_sec) / dur).clamp(0.0, 1.0) as f32;
-        let smooth_p = smootherstep(wp);
+    for (range, row_w, row_y) in &rows {
+        let mut cur_x = center_x - *row_w * 0.5;
+        for idx in range.clone() {
+            let w = &line.words[idx];
+            let ww = widths[idx];
+            let dur = (w.end_sec - w.start_sec).max(0.06);
+            let wp = ((pos_sec - w.start_sec) / dur).clamp(0.0, 1.0) as f32;
+            let smooth_p = smootherstep(wp);
 
-        // True continuous 180 Hz GPU vertex scaling (base scale * subtle elastic pop) — zero 1px snaps!
-        let lift_y = -4.5 * smooth_p * scale;
-        let pop = (wp * std::f32::consts::PI).sin();
-        let word_scale = scale * (1.0 + 0.045 * pop);
-        let word_center = Pos2::new(cur_x + ww * 0.5, y + lift_y);
+            let lift_y = -4.5 * smooth_p * scale;
+            let pop = (wp * std::f32::consts::PI).sin();
+            let word_scale = scale * (1.0 + 0.045 * pop);
+            let word_center = Pos2::new(cur_x + ww * 0.5, *row_y + lift_y);
 
-        let dim_col = Color32::from_rgba_unmultiplied(
-            215,
-            228,
-            245,
-            (line_alpha * 0.36 * 255.0) as u8,
-        );
-        let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (line_alpha * 255.0) as u8);
-        let pad_x = (ww * 0.14).max(6.0);
-
-        if wp <= 0.002 {
-            // Unsung: draw dim base only (no dual-layer overlap)
-            draw_shadowed_scaled_text(
-                painter,
-                word_center,
-                &w.text,
-                font.clone(),
-                dim_col,
-                word_scale,
-                line_alpha * 0.55,
+            let dim_col = Color32::from_rgba_unmultiplied(
+                215,
+                228,
+                245,
+                (line_alpha * 0.36 * 255.0) as u8,
             );
-        } else if wp >= 0.995 {
-            // Fully sung: draw crisp luminous foreground only (zero dim-layer bleed!)
-            draw_shadowed_scaled_text(
-                painter,
-                word_center,
-                &w.text,
-                font.clone(),
-                lit_col,
-                word_scale,
-                line_alpha,
-            );
-        } else {
-            // Active sweep: strictly complementary left (lit) and right (dim) clip rects -> ZERO overlap!
-            let sweep_x = cur_x + ww * wp;
-            let right_rect = Rect::from_min_max(
-                Pos2::new(sweep_x, y - 42.0),
-                Pos2::new(cur_x + ww + pad_x, y + 42.0),
-            )
-            .intersect(stage_clip);
-            let right_painter = painter.with_clip_rect(right_rect);
-            draw_shadowed_scaled_text(
-                &right_painter,
-                word_center,
-                &w.text,
-                font.clone(),
-                dim_col,
-                word_scale,
-                line_alpha * 0.55,
-            );
+            let lit_col =
+                Color32::from_rgba_unmultiplied(252, 253, 255, (line_alpha * 255.0) as u8);
+            let pad_x = (ww * 0.14).max(6.0);
 
-            let left_rect = Rect::from_min_max(
-                Pos2::new(cur_x - pad_x, y - 42.0),
-                Pos2::new(sweep_x, y + 42.0),
-            )
-            .intersect(stage_clip);
-            let left_painter = painter.with_clip_rect(left_rect);
-            if pop > 0.01 {
-                draw_soft_glow_halo(
+            if wp <= 0.002 {
+                draw_shadowed_scaled_text(
+                    painter,
+                    word_center,
+                    &w.text,
+                    font.clone(),
+                    dim_col,
+                    word_scale,
+                    line_alpha * 0.55,
+                );
+            } else if wp >= 0.995 {
+                draw_shadowed_scaled_text(
+                    painter,
+                    word_center,
+                    &w.text,
+                    font.clone(),
+                    lit_col,
+                    word_scale,
+                    line_alpha,
+                );
+            } else {
+                let sweep_x = cur_x + ww * wp;
+                let right_rect = Rect::from_min_max(
+                    Pos2::new(sweep_x, *row_y - 42.0),
+                    Pos2::new(cur_x + ww + pad_x, *row_y + 42.0),
+                )
+                .intersect(stage_clip);
+                let right_painter = painter.with_clip_rect(right_rect);
+                draw_shadowed_scaled_text(
+                    &right_painter,
+                    word_center,
+                    &w.text,
+                    font.clone(),
+                    dim_col,
+                    word_scale,
+                    line_alpha * 0.55,
+                );
+
+                let left_rect = Rect::from_min_max(
+                    Pos2::new(cur_x - pad_x, *row_y - 42.0),
+                    Pos2::new(sweep_x, *row_y + 42.0),
+                )
+                .intersect(stage_clip);
+                let left_painter = painter.with_clip_rect(left_rect);
+                if pop > 0.01 {
+                    draw_soft_glow_halo(
+                        &left_painter,
+                        word_center,
+                        &w.text,
+                        font,
+                        word_scale,
+                        pop * line_alpha * 0.38,
+                        accent_rgb,
+                    );
+                }
+                draw_shadowed_scaled_text(
                     &left_painter,
                     word_center,
                     &w.text,
-                    font,
+                    font.clone(),
+                    lit_col,
                     word_scale,
-                    pop * line_alpha * 0.38,
-                    accent_rgb,
+                    line_alpha,
                 );
             }
-            draw_shadowed_scaled_text(
-                &left_painter,
-                word_center,
-                &w.text,
-                font.clone(),
-                lit_col,
-                word_scale,
-                line_alpha,
-            );
-        }
 
-        cur_x += ww;
+            cur_x += ww;
+        }
     }
+    split_at.is_some()
 }
 
 /// Soft same-size 4-tap luminous bloom halo (zero mismatched-scale ghosting!).
@@ -916,6 +1068,7 @@ fn tokenize_pseudo_syllables(text: &str) -> (Vec<(String, f32, f32)>, f32) {
 }
 
 /// Render synthesized pseudo-syllables driven by live BPM + vocal presence cursor!
+/// Returns `true` if wrapped into 2 centered rows on narrow/portrait screens.
 #[allow(clippy::too_many_arguments)]
 fn draw_pseudo_verbatim_line(
     painter: &egui::Painter,
@@ -930,7 +1083,7 @@ fn draw_pseudo_verbatim_line(
     scale: f32,
     line_alpha: f32,
     accent_rgb: [f32; 3],
-) {
+) -> bool {
     let mut widths = Vec::with_capacity(tokens.len());
     let mut total_w = 0.0_f32;
     for (txt, _, _) in tokens {
@@ -940,122 +1093,249 @@ fn draw_pseudo_verbatim_line(
         total_w += ww;
     }
 
-    // Smoothly auto-fit ultra-long pseudo-verbatim lines so characters NEVER clip!
     let _ = full_text;
-    let fit = if total_w > max_width {
-        (max_width / total_w).clamp(0.52, 1.0)
+    let split_at = if max_width < 460.0 && total_w > max_width * 1.15 && tokens.len() >= 2 {
+        find_token_split_index(&widths, |idx| tokens[idx].0.trim().is_empty())
     } else {
-        1.0
+        None
     };
+
+    let (rows, fit) = if let Some(k) = split_at {
+        let w1: f32 = widths[..k].iter().sum();
+        let w2: f32 = widths[k..].iter().sum();
+        let max_row = w1.max(w2);
+        let fit = if max_row > max_width {
+            (max_width / max_row).clamp(0.58, 1.0)
+        } else {
+            1.0
+        };
+        let row_gap = 33.0 * (scale * fit).max(0.70);
+        (
+            vec![
+                (0..k, w1 * fit, y - row_gap * 0.5),
+                (k..tokens.len(), w2 * fit, y + row_gap * 0.5),
+            ],
+            fit,
+        )
+    } else {
+        let fit = if total_w > max_width {
+            (max_width / total_w).clamp(0.52, 1.0)
+        } else {
+            1.0
+        };
+        (vec![(0..tokens.len(), total_w * fit, y)], fit)
+    };
+
     let scale = scale * fit;
-    total_w *= fit;
     for w in &mut widths {
         *w *= fit;
     }
 
-    let mut cur_x = center_x - total_w * 0.5;
-    for ((txt, s0, s1), &ww) in tokens.iter().zip(widths.iter()) {
-        let raw_span = *s1 - *s0;
-        let is_zero_weight = raw_span < 1e-5;
-        let wp = if is_zero_weight {
-            // Zero-weight punctuation: lights smoothly right with the adjacent sung character
-            // without consuming any timing budget or getting stuck dim at line end!
-            if *s0 <= 1e-5 {
-                if cursor > 0.005 { 1.0 } else { 0.0 }
+    for (range, row_w, row_y) in &rows {
+        let mut cur_x = center_x - *row_w * 0.5;
+        for idx in range.clone() {
+            let (txt, s0, s1) = &tokens[idx];
+            let ww = widths[idx];
+            let raw_span = *s1 - *s0;
+            let is_zero_weight = raw_span < 1e-5;
+            let wp = if is_zero_weight {
+                if *s0 <= 1e-5 {
+                    if cursor > 0.005 { 1.0 } else { 0.0 }
+                } else {
+                    ((cursor - (*s0 - 0.012).max(0.0)) / 0.012).clamp(0.0, 1.0)
+                }
             } else {
-                ((cursor - (*s0 - 0.012).max(0.0)) / 0.012).clamp(0.0, 1.0)
-            }
-        } else {
-            ((cursor - *s0) / raw_span.max(0.015)).clamp(0.0, 1.0)
-        };
-        let smooth_p = smootherstep(wp);
+                ((cursor - *s0) / raw_span.max(0.015)).clamp(0.0, 1.0)
+            };
+            let smooth_p = smootherstep(wp);
 
-        let lift_y = -4.2 * smooth_p * scale;
-        let pop = if is_zero_weight {
-            0.0
-        } else {
-            (wp * std::f32::consts::PI).sin()
-        };
-        let word_scale = scale * (1.0 + 0.042 * pop);
-        let word_center = Pos2::new(cur_x + ww * 0.5, y + lift_y);
+            let lift_y = -4.2 * smooth_p * scale;
+            let pop = if is_zero_weight {
+                0.0
+            } else {
+                (wp * std::f32::consts::PI).sin()
+            };
+            let word_scale = scale * (1.0 + 0.042 * pop);
+            let word_center = Pos2::new(cur_x + ww * 0.5, *row_y + lift_y);
 
-        let dim_col = Color32::from_rgba_unmultiplied(
-            215,
-            228,
-            245,
-            (line_alpha * 0.38 * 255.0) as u8,
-        );
-        let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (line_alpha * 255.0) as u8);
-        let pad_x = (ww * 0.14).max(6.0);
-
-        if wp <= 0.002 {
-            draw_shadowed_scaled_text(
-                painter,
-                word_center,
-                txt,
-                font.clone(),
-                dim_col,
-                word_scale,
-                line_alpha * 0.55,
+            let dim_col = Color32::from_rgba_unmultiplied(
+                215,
+                228,
+                245,
+                (line_alpha * 0.38 * 255.0) as u8,
             );
-        } else if wp >= 0.995 {
-            draw_shadowed_scaled_text(
-                painter,
-                word_center,
-                txt,
-                font.clone(),
-                lit_col,
-                word_scale,
-                line_alpha,
-            );
-        } else {
-            let sweep_x = cur_x + ww * wp;
-            let right_rect = Rect::from_min_max(
-                Pos2::new(sweep_x, y - 42.0),
-                Pos2::new(cur_x + ww + pad_x, y + 42.0),
-            )
-            .intersect(stage_clip);
-            let right_painter = painter.with_clip_rect(right_rect);
-            draw_shadowed_scaled_text(
-                &right_painter,
-                word_center,
-                txt,
-                font.clone(),
-                dim_col,
-                word_scale,
-                line_alpha * 0.55,
-            );
+            let lit_col =
+                Color32::from_rgba_unmultiplied(252, 253, 255, (line_alpha * 255.0) as u8);
+            let pad_x = (ww * 0.14).max(6.0);
 
-            let left_rect = Rect::from_min_max(
-                Pos2::new(cur_x - pad_x, y - 42.0),
-                Pos2::new(sweep_x, y + 42.0),
-            )
-            .intersect(stage_clip);
-            let left_painter = painter.with_clip_rect(left_rect);
-            if pop > 0.01 {
-                draw_soft_glow_halo(
+            if wp <= 0.002 {
+                draw_shadowed_scaled_text(
+                    painter,
+                    word_center,
+                    txt,
+                    font.clone(),
+                    dim_col,
+                    word_scale,
+                    line_alpha * 0.55,
+                );
+            } else if wp >= 0.995 {
+                draw_shadowed_scaled_text(
+                    painter,
+                    word_center,
+                    txt,
+                    font.clone(),
+                    lit_col,
+                    word_scale,
+                    line_alpha,
+                );
+            } else {
+                let sweep_x = cur_x + ww * wp;
+                let right_rect = Rect::from_min_max(
+                    Pos2::new(sweep_x, *row_y - 42.0),
+                    Pos2::new(cur_x + ww + pad_x, *row_y + 42.0),
+                )
+                .intersect(stage_clip);
+                let right_painter = painter.with_clip_rect(right_rect);
+                draw_shadowed_scaled_text(
+                    &right_painter,
+                    word_center,
+                    txt,
+                    font.clone(),
+                    dim_col,
+                    word_scale,
+                    line_alpha * 0.55,
+                );
+
+                let left_rect = Rect::from_min_max(
+                    Pos2::new(cur_x - pad_x, *row_y - 42.0),
+                    Pos2::new(sweep_x, *row_y + 42.0),
+                )
+                .intersect(stage_clip);
+                let left_painter = painter.with_clip_rect(left_rect);
+                if pop > 0.01 {
+                    draw_soft_glow_halo(
+                        &left_painter,
+                        word_center,
+                        txt,
+                        font,
+                        word_scale,
+                        pop * line_alpha * 0.36,
+                        accent_rgb,
+                    );
+                }
+                draw_shadowed_scaled_text(
                     &left_painter,
                     word_center,
                     txt,
-                    font,
+                    font.clone(),
+                    lit_col,
                     word_scale,
-                    pop * line_alpha * 0.36,
-                    accent_rgb,
+                    line_alpha,
                 );
             }
-            draw_shadowed_scaled_text(
-                &left_painter,
-                word_center,
-                txt,
-                font.clone(),
-                lit_col,
-                word_scale,
-                line_alpha,
-            );
-        }
 
-        cur_x += ww;
+            cur_x += ww;
+        }
     }
+    split_at.is_some()
+}
+
+/// Approximate visual width weight (CJK / wide chars count as 2.0, ASCII as 1.0).
+fn visual_weight(text: &str) -> f32 {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                1.0
+            } else {
+                1.85
+            }
+        })
+        .sum()
+}
+
+/// Split an ultra-long lyric line into two balanced centered rows, preferring natural
+/// word/clause boundaries near the visual midpoint.
+fn split_text_balanced(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    let total = visual_weight(trimmed);
+    if total < 12.0 {
+        return None;
+    }
+    let half = total * 0.5;
+    let mut best_space: Option<(usize, f32)> = None;
+    let mut best_punct: Option<(usize, f32)> = None;
+    let mut best_any: Option<(usize, f32)> = None;
+
+    let mut acc = 0.0_f32;
+    for (byte_idx, ch) in trimmed.char_indices() {
+        let w = if ch.is_ascii() { 1.0 } else { 1.85 };
+        let next_idx = byte_idx + ch.len_utf8();
+        let mid_after = acc + w;
+        let frac = mid_after / total;
+
+        if byte_idx > 0 && next_idx < trimmed.len() && (0.24..=0.76).contains(&frac) {
+            let dist = (mid_after - half).abs();
+            if ch.is_whitespace() {
+                if best_space.is_none_or(|(_, d)| dist < d) {
+                    best_space = Some((next_idx, dist));
+                }
+            } else if matches!(ch, '，' | '、' | '。' | ',' | ';' | '—' | '・') {
+                if best_punct.is_none_or(|(_, d)| dist < d) {
+                    best_punct = Some((next_idx, dist));
+                }
+            }
+            if best_any.is_none_or(|(_, d)| dist < d) {
+                best_any = Some((next_idx, dist));
+            }
+        }
+        acc = mid_after;
+    }
+
+    let split_idx = best_space
+        .or(best_punct)
+        .or(best_any)
+        .map(|(i, _)| i)?;
+    let left = trimmed[..split_idx].trim();
+    let right = trimmed[split_idx..].trim();
+    if left.is_empty() || right.is_empty() {
+        None
+    } else {
+        Some((left, right))
+    }
+}
+
+/// Find the best token index `k` (`1..widths.len()`) to split a token row into 2 balanced rows.
+fn find_token_split_index(widths: &[f32], is_space: impl Fn(usize) -> bool) -> Option<usize> {
+    if widths.len() < 2 {
+        return None;
+    }
+    let total: f32 = widths.iter().sum();
+    if total <= 1.0 {
+        return None;
+    }
+    let half = total * 0.5;
+    let mut acc = 0.0_f32;
+    let mut best_space: Option<(usize, f32)> = None;
+    let mut best_any: Option<(usize, f32)> = None;
+
+    for (i, &w) in widths.iter().enumerate() {
+        acc += w;
+        let k = i + 1;
+        if k >= widths.len() {
+            break;
+        }
+        let frac = acc / total;
+        let dist = (acc - half).abs();
+        if (0.26..=0.74).contains(&frac) && is_space(i) {
+            if best_space.is_none_or(|(_, d)| dist < d) {
+                best_space = Some((k, dist));
+            }
+        }
+        if best_any.is_none_or(|(_, d)| dist < d) {
+            best_any = Some((k, dist));
+        }
+    }
+    best_space.or(best_any).map(|(k, _)| k)
 }
 
 /// Render text laid out at a fixed crisp base `FontId`, then continuously scaled on the GPU
@@ -1140,5 +1420,26 @@ mod tests {
                 assert!((b - a).abs() < 1e-6, "Punctuation '{s}' should have 0 weight");
             }
         }
+    }
+
+    #[test]
+    fn test_split_text_balanced_latin_and_cjk() {
+        let (a, b) = split_text_balanced("Et lux perpetua luceat eis in aeternum").unwrap();
+        assert!(!a.is_empty() && !b.is_empty());
+        assert!(!a.ends_with(' ') && !b.starts_with(' '));
+        assert_eq!(format!("{a} {b}"), "Et lux perpetua luceat eis in aeternum");
+
+        let (c1, c2) = split_text_balanced("让永恒的光芒照耀他们，直到星海尽头").unwrap();
+        assert_eq!(c1, "让永恒的光芒照耀他们，");
+        assert_eq!(c2, "直到星海尽头");
+
+        assert!(split_text_balanced("Short").is_none());
+    }
+
+    #[test]
+    fn test_find_token_split_index() {
+        let widths = [30.0, 10.0, 40.0, 10.0, 35.0, 10.0, 35.0];
+        let k = find_token_split_index(&widths, |i| i == 1 || i == 3 || i == 5).unwrap();
+        assert_eq!(k, 4); // Splits cleanly right after the middle space token
     }
 }

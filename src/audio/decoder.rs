@@ -46,6 +46,15 @@ impl WaveThumbnail {
     }
 }
 
+/// Lightweight playlist metadata entry (zero PCM memory until selected).
+#[derive(Debug, Clone)]
+pub struct TrackEntry {
+    pub path: PathBuf,
+    pub title: String,
+    pub artist: String,
+    pub sample_rate: u32,
+}
+
 /// Decoded audio track preserved at its **native sample rate**
 /// (supports 44.1 kHz, 48 kHz, 88.2 kHz, 96 kHz, 176.4 kHz, 192 kHz, 384 kHz, 768 kHz+).
 #[derive(Debug, Clone)]
@@ -107,6 +116,94 @@ fn absorb_metadata_revision(
             *embedded_cover = Some(chosen.data.to_vec());
         }
     }
+}
+
+fn apply_filename_fallback(path: &Path, tag_title: &mut String, tag_artist: &mut String) {
+    if !tag_title.is_empty() {
+        return;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Unknown Track")
+        .trim();
+    if let Some((left, right)) = stem.split_once(" - ") {
+        let clean_left =
+            left.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
+        if tag_artist.is_empty() && !clean_left.is_empty() {
+            *tag_artist = clean_left.trim().to_string();
+        }
+        *tag_title = right.trim().to_string();
+    } else {
+        *tag_title = stem.to_string();
+    }
+}
+
+/// Fast container/tag probe without decoding PCM packets (prevents OOM on large playlists).
+pub fn probe_track_meta(path: &Path) -> Result<TrackEntry, String> {
+    let file = File::open(path).map_err(|e| format!("Failed to open {:?}: {}", path, e))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let mut probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("Unsupported format: {}", e))?;
+
+    let mut tag_title = String::new();
+    let mut tag_artist = String::new();
+    let mut tag_album = String::new();
+    let mut embedded_lyrics: Option<String> = None;
+    let mut embedded_cover: Option<Vec<u8>> = None;
+
+    if let Some(mut container_meta) = probed.metadata.get() {
+        if let Some(rev) = container_meta.skip_to_latest() {
+            absorb_metadata_revision(
+                rev,
+                &mut tag_title,
+                &mut tag_artist,
+                &mut tag_album,
+                &mut embedded_lyrics,
+                &mut embedded_cover,
+            );
+        }
+    }
+
+    let mut format = probed.format;
+    if let Some(rev) = format.metadata().skip_to_latest() {
+        absorb_metadata_revision(
+            rev,
+            &mut tag_title,
+            &mut tag_artist,
+            &mut tag_album,
+            &mut embedded_lyrics,
+            &mut embedded_cover,
+        );
+    }
+
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| "No decodable audio track found".to_string())?;
+    let sample_rate = track.codec_params.sample_rate.unwrap_or(48_000);
+
+    apply_filename_fallback(path, &mut tag_title, &mut tag_artist);
+
+    Ok(TrackEntry {
+        path: path.to_path_buf(),
+        title: tag_title,
+        artist: tag_artist,
+        sample_rate,
+    })
 }
 
 /// Decode an audio file via `symphonia` while preserving its native sample rate
@@ -232,24 +329,7 @@ pub fn load_audio_file(path: &Path) -> Result<DecodedTrack, String> {
     }
 
     let thumbnail = WaveThumbnail::from_stereo(&samples, 256);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Unknown Track")
-        .trim();
-
-    // Smart filename fallback (`Artist - Title.flac`) when ID3/Vorbis tags are absent
-    if tag_title.is_empty() {
-        if let Some((left, right)) = stem.split_once(" - ") {
-            let clean_left = left.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
-            if tag_artist.is_empty() && !clean_left.is_empty() {
-                tag_artist = clean_left.trim().to_string();
-            }
-            tag_title = right.trim().to_string();
-        } else {
-            tag_title = stem.to_string();
-        }
-    }
+    apply_filename_fallback(path, &mut tag_title, &mut tag_artist);
 
     Ok(DecodedTrack {
         title: tag_title,

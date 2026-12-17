@@ -247,6 +247,7 @@ pub fn run_export(args: ExportArgs) {
         SyncedLyrics::default()
     };
     if !lyrics.lines.is_empty() {
+        #[cfg_attr(not(feature = "onnx-align"), allow(unused_mut))]
         let mut used_onnx = false;
         #[cfg(feature = "onnx-align")]
         {
@@ -1335,7 +1336,7 @@ pub fn run_export(args: ExportArgs) {
                     let div_x = cx - 55.0;
                     painter.line_segment(
                         [Pos2::new(div_x, cy - 285.0), Pos2::new(div_x, cy + 285.0)],
-                        egui::Stroke::new(1.0, c_gold_line),
+                        egui::Stroke::new(1.0_f32, c_gold_line),
                     );
 
                     // Right Zone: Editorial Film / Artbook Typography
@@ -1420,7 +1421,7 @@ pub fn run_export(args: ExportArgs) {
                     // Fine antique-gold horizontal hairline rule
                     painter.line_segment(
                         [Pos2::new(rx, y), Pos2::new(rx + 540.0, y)],
-                        egui::Stroke::new(0.8, c_gold_line),
+                        egui::Stroke::new(0.8_f32, c_gold_line),
                     );
                     y += 20.0;
 

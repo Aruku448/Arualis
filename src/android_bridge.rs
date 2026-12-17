@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,8 @@ static JAVA_VM_PTR: AtomicUsize = AtomicUsize::new(0);
 static ACTIVITY_PTR: AtomicUsize = AtomicUsize::new(0);
 static INTERNAL_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static PICKED_FILES: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
+static LOCAL_MEDIA_ACTIONS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static LAST_LOCAL_NOTIF: OnceLock<Mutex<(bool, bool, String, String)>> = OnceLock::new();
 static MEDIA_SESSION: OnceLock<Mutex<Option<MprisTrackInfo>>> = OnceLock::new();
 static AUDIO_OUTPUT_DEVICE: OnceLock<Mutex<String>> = OnceLock::new();
 static NOTIFICATION_LISTENER_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -25,6 +27,22 @@ static READ_AUDIO_GRANTED: AtomicBool = AtomicBool::new(false);
 static CAPTURE_MODE: AtomicU32 = AtomicU32::new(0);
 static CAPTURE_RUNNING: AtomicBool = AtomicBool::new(false);
 static CAPTURE_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
+static WINDOW_INSETS_PX: [AtomicI32; 4] = [
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+];
+
+/// Display cutout + system bars safe-area insets in physical pixels: `[left, top, right, bottom]`.
+pub fn window_insets_px() -> [f32; 4] {
+    [
+        WINDOW_INSETS_PX[0].load(Ordering::Relaxed).max(0) as f32,
+        WINDOW_INSETS_PX[1].load(Ordering::Relaxed).max(0) as f32,
+        WINDOW_INSETS_PX[2].load(Ordering::Relaxed).max(0) as f32,
+        WINDOW_INSETS_PX[3].load(Ordering::Relaxed).max(0) as f32,
+    ]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AndroidCaptureMode {
@@ -93,6 +111,53 @@ pub fn internal_data_dir() -> Option<PathBuf> {
 pub fn drain_picked_files() -> Vec<PathBuf> {
     let mut guard = picked_files_queue().lock().unwrap_or_else(|e| e.into_inner());
     guard.drain(..).collect()
+}
+
+fn local_media_actions_queue() -> &'static Mutex<VecDeque<String>> {
+    LOCAL_MEDIA_ACTIONS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+pub fn drain_local_media_actions() -> Vec<String> {
+    let mut guard = local_media_actions_queue()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.drain(..).collect()
+}
+
+pub fn sync_local_playback_notification(active: bool, playing: bool, title: &str, artist: &str) {
+    let slot = LAST_LOCAL_NOTIF.get_or_init(|| Mutex::new((false, false, String::new(), String::new())));
+    let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0 == active && last.1 == playing && last.2 == title && last.3 == artist {
+        return;
+    }
+    *last = (active, playing, title.to_string(), artist.to_string());
+    drop(last);
+
+    let title_owned = title.to_string();
+    let artist_owned = artist.to_string();
+    with_activity(|env, activity| {
+        let j_title = env
+            .new_string(&title_owned)
+            .unwrap_or_else(|_| env.new_string("").unwrap());
+        let j_artist = env
+            .new_string(&artist_owned)
+            .unwrap_or_else(|_| env.new_string("").unwrap());
+        let j_title_obj: JObject = j_title.into();
+        let j_artist_obj: JObject = j_artist.into();
+        if let Err(e) = env.call_method(
+            activity,
+            "updateLocalPlaybackNotification",
+            "(ZZLjava/lang/String;Ljava/lang/String;)V",
+            &[
+                JValue::Bool(if active { 1 } else { 0 }),
+                JValue::Bool(if playing { 1 } else { 0 }),
+                JValue::Object(&j_title_obj),
+                JValue::Object(&j_artist_obj),
+            ],
+        ) {
+            log::error!("updateLocalPlaybackNotification JNI call failed: {e}");
+        }
+    });
 }
 
 pub fn poll_media_session() -> Option<MprisTrackInfo> {
@@ -495,6 +560,36 @@ pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnAudioDeviceChan
     if !key.is_empty() {
         let mut slot = audio_device_slot().lock().unwrap_or_else(|e| e.into_inner());
         *slot = key;
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnWindowInsets<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    left: jint,
+    top: jint,
+    right: jint,
+    bottom: jint,
+) {
+    WINDOW_INSETS_PX[0].store(left.max(0), Ordering::Relaxed);
+    WINDOW_INSETS_PX[1].store(top.max(0), Ordering::Relaxed);
+    WINDOW_INSETS_PX[2].store(right.max(0), Ordering::Relaxed);
+    WINDOW_INSETS_PX[3].store(bottom.max(0), Ordering::Relaxed);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnLocalMediaAction<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    action: JString<'local>,
+) {
+    let act = jstring_to_rust(&mut env, action);
+    if !act.is_empty() {
+        let mut guard = local_media_actions_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.push_back(act);
     }
 }
 

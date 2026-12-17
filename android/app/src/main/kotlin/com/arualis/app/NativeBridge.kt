@@ -28,5 +28,9 @@ object NativeBridge {
 
     external fun nativeOnAudioDeviceChanged(deviceKey: String)
 
+    external fun nativeOnWindowInsets(left: Int, top: Int, right: Int, bottom: Int)
+
+    external fun nativeOnLocalMediaAction(action: String)
+
     external fun nativePushLoopbackPcm(samples: FloatArray, count: Int, sampleRate: Int)
 }
