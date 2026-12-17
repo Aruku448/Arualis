@@ -88,6 +88,8 @@ pub struct HudState {
     was_in_long_interlude: bool,
     last_pointer_pos: Option<Pos2>,
     pub last_interaction: Instant,
+    #[cfg(target_os = "android")]
+    loopback_enabled_at: Option<Instant>,
 }
 
 impl HudState {
@@ -98,6 +100,20 @@ impl HudState {
             self.drawer_tab = tab;
             self.drawer_open = true;
             self.last_interaction = Instant::now();
+        }
+    }
+
+    /// Restore HUD / drawer visibility cleanly when returning from another Android app or
+    /// system permission dialog so controls never get stuck invisible mid-retreat animation.
+    pub fn reset_on_resume(&mut self) {
+        self.last_interaction = Instant::now();
+        self.last_pointer_pos = None;
+        self.scrub_frac = None;
+        self.pending_ui_scale = None;
+        if self.drawer_open {
+            self.drawer_alpha = self.drawer_alpha.max(0.88);
+        } else {
+            self.hud_alpha = self.hud_alpha.max(0.88);
         }
     }
 }
@@ -145,6 +161,8 @@ impl Default for HudState {
             was_in_long_interlude: false,
             last_pointer_pos: None,
             last_interaction: Instant::now(),
+            #[cfg(target_os = "android")]
+            loopback_enabled_at: None,
         }
     }
 }
@@ -1102,6 +1120,13 @@ pub fn draw_hud(
                 });
         }
         if cover_clicked {
+            #[cfg(target_os = "android")]
+            {
+                // On touchscreens, tapping the large upper album showcase wakes the dock instead
+                // of abruptly jumping out of Arualis into another app by accident.
+                hud.last_interaction = Instant::now();
+            }
+            #[cfg(not(target_os = "android"))]
             if is_streaming {
                 streaming.send_command(MprisCommand::Raise);
                 let name = stream_snap
@@ -1299,7 +1324,7 @@ pub fn draw_hud(
     let ha = hud.hud_alpha.clamp(0.0, 1.0);
     let _ = fps;
 
-    // Subtle auto-fading toast pill just above the dock (never clutters the top sky!)
+    // Subtle auto-fading toast pill positioned dynamically to NEVER overlap dock, drawer, or notch!
     if let Some(ref toast) = hud.status_toast {
         let age = hud.toast_shown_at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
         let t_alpha = if age < 0.2 {
@@ -1310,28 +1335,60 @@ pub fn draw_hud(
             1.0
         };
         if t_alpha > 0.02 {
-            egui::Area::new(egui::Id::new("arualis_toast_pill"))
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -112.0))
+            let max_toast_w = (avail_w - 36.0).clamp(180.0, 420.0);
+            let toast_area = if is_compact {
+                if hud.drawer_open {
+                    egui::Area::new(egui::Id::new("arualis_toast_pill"))
+                        .order(egui::Order::Tooltip)
+                        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 34.0))
+                } else {
+                    let y_off = -(screen.height() - dock_rect.top() + 14.0).max(28.0);
+                    egui::Area::new(egui::Id::new("arualis_toast_pill"))
+                        .order(egui::Order::Tooltip)
+                        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, y_off))
+                }
+            } else if scene.config.dock_position == DockPosition::TopCenter {
+                let x_off = (avail_w - screen.width()) * 0.5;
+                let y_off = dock_rect.bottom() + 14.0;
+                egui::Area::new(egui::Id::new("arualis_toast_pill"))
+                    .order(egui::Order::Tooltip)
+                    .anchor(Align2::CENTER_TOP, Vec2::new(x_off, y_off))
+            } else {
+                let x_off = (avail_w - screen.width()) * 0.5;
+                let y_off = if hud.hud_alpha > 0.1 {
+                    -(screen.height() - dock_rect.top() + 14.0).max(24.0)
+                } else {
+                    -24.0
+                };
+                egui::Area::new(egui::Id::new("arualis_toast_pill"))
+                    .order(egui::Order::Tooltip)
+                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(x_off, y_off))
+            };
+            toast_area
                 .interactable(false)
                 .show(ctx, |ui| {
+                    ui.set_max_width(max_toast_w);
                     egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(12, 13, 20, (t_alpha * 185.0) as u8))
+                        .fill(Color32::from_rgba_unmultiplied(10, 12, 18, (t_alpha * 220.0) as u8))
                         .stroke(Stroke::new(
                             1.0_f32,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, (t_alpha * 38.0) as u8),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, (t_alpha * 48.0) as u8),
                         ))
                         .corner_radius(CornerRadius::same(14))
-                        .inner_margin(egui::Margin::symmetric(14, 5))
+                        .inner_margin(egui::Margin::symmetric(14, 6))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(toast)
-                                    .size(11.5)
-                                    .color(Color32::from_rgba_unmultiplied(
-                                        236,
-                                        240,
-                                        248,
-                                        (t_alpha * 225.0) as u8,
-                                    )),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(toast)
+                                        .size(11.5)
+                                        .color(Color32::from_rgba_unmultiplied(
+                                            242,
+                                            246,
+                                            254,
+                                            (t_alpha * 240.0) as u8,
+                                        )),
+                                )
+                                .wrap(),
                             );
                         });
                 });
@@ -1400,13 +1457,22 @@ pub fn draw_hud(
                                             );
                                             if art_resp.clicked() {
                                                 if is_streaming {
-                                                    streaming.send_command(MprisCommand::Raise);
-                                                    let name = stream_snap
-                                                        .track
-                                                        .as_ref()
-                                                        .map(|t| t.player_name.as_str())
-                                                        .unwrap_or("播放器");
-                                                    hud.status_toast = Some(format!("已唤起 {name}"));
+                                                    #[cfg(target_os = "android")]
+                                                    let allow_raise = ha > 0.96
+                                                        && hud.loopback_enabled_at.map_or(true, |t| {
+                                                            t.elapsed().as_secs_f32() > 1.8
+                                                        });
+                                                    #[cfg(not(target_os = "android"))]
+                                                    let allow_raise = true;
+                                                    if allow_raise {
+                                                        streaming.send_command(MprisCommand::Raise);
+                                                        let name = stream_snap
+                                                            .track
+                                                            .as_ref()
+                                                            .map(|t| t.player_name.as_str())
+                                                            .unwrap_or("播放器");
+                                                        hud.status_toast = Some(format!("已唤起 {name}"));
+                                                    }
                                                 } else {
                                                     hud.toggle_drawer(DrawerTab::Queue);
                                                 }
@@ -1735,6 +1801,10 @@ pub fn draw_hud(
                                         Ok(msg) => {
                                             scene.config.palette = ColorPalette::CoverAuto;
                                             hud.status_toast = Some(msg);
+                                            #[cfg(target_os = "android")]
+                                            {
+                                                hud.loopback_enabled_at = Some(Instant::now());
+                                            }
                                         }
                                         Err(e) => {
                                             hud.status_toast = Some(format!("监听失败: {e}"))

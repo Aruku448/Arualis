@@ -186,7 +186,9 @@ impl ApplicationHandler for App {
                 None,
                 None,
             ));
-            self.hud.last_interaction = Instant::now();
+            self.hud.reset_on_resume();
+            self.active_touches.clear();
+            self.last_pinch_dist = None;
             self.last_frame = Instant::now();
             self.next_frame_at = Instant::now();
             window.request_redraw();
@@ -241,10 +243,13 @@ impl ApplicationHandler for App {
 
         // Unconditionally wake the HUD on any touch/click/focus BEFORE egui can consume the event,
         // so auto-faded mobile controls always respond immediately even during retreat animations!
-        if matches!(
-            event,
-            WindowEvent::Touch(_) | WindowEvent::MouseInput { .. } | WindowEvent::Focused(true)
-        ) {
+        if matches!(event, WindowEvent::Focused(true)) {
+            self.hud.reset_on_resume();
+            self.active_touches.clear();
+            self.last_pinch_dist = None;
+            #[cfg(target_os = "android")]
+            window.request_redraw();
+        } else if matches!(event, WindowEvent::Touch(_) | WindowEvent::MouseInput { .. }) {
             self.hud.last_interaction = Instant::now();
             #[cfg(target_os = "android")]
             window.request_redraw();

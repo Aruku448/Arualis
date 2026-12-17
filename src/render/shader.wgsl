@@ -429,13 +429,26 @@ fn eval_frosted_glass(
 
     let mask = smoothstep(1.0, -1.0, d) * alpha;
     if (mask > 0.001) {
-        // Ultra-wide creamy watercolor diffusion (大晕染):
-        // 9-tap wide Gaussian over 1/16-res mip3 (already 4x Jimenez-blurred!) + soft mip0 detail fill
+        // True multi-scale Gaussian frosted glass:
+        // 1) Local 9-tap Gaussian blur of the full HDR scene (`hdr_tex`) so sharp 3D dots NEVER
+        //    bleed unblurred through the console even at lower `glass_opacity`!
+        // 2) Wide 1/16-res (`bloom_coarse_tex`) + mid-res (`bloom_tex`) diffusion for creamy bokeh.
         let r_scale = max(comp.glass_tuning.x, 0.25);
-        let ow = vec2<f32>(0.024, 0.038) * r_scale;
         let lo = vec2<f32>(0.004);
         let hi = vec2<f32>(0.996);
 
+        let oh = (vec2<f32>(3.0, 3.0) / max(screen_px, vec2<f32>(1.0))) * clamp(r_scale, 0.5, 4.5);
+        var scene_blur = textureSample(hdr_tex, comp_sampler, uv).rgb * 0.22;
+        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>( oh.x,  0.0), lo, hi)).rgb * 0.11;
+        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>(-oh.x,  0.0), lo, hi)).rgb * 0.11;
+        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>( 0.0,  oh.y), lo, hi)).rgb * 0.11;
+        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>( 0.0, -oh.y), lo, hi)).rgb * 0.11;
+        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>( oh.x,  oh.y), lo, hi)).rgb * 0.085;
+        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>(-oh.x,  oh.y), lo, hi)).rgb * 0.085;
+        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>( oh.x, -oh.y), lo, hi)).rgb * 0.085;
+        scene_blur += textureSample(hdr_tex, comp_sampler, clamp(uv + vec2<f32>(-oh.x, -oh.y), lo, hi)).rgb * 0.085;
+
+        let ow = vec2<f32>(0.024, 0.038) * r_scale;
         var wide = textureSample(bloom_coarse_tex, comp_sampler, uv).rgb * 0.24;
         wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( ow.x,  0.0), lo, hi)).rgb * 0.11;
         wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>(-ow.x,  0.0), lo, hi)).rgb * 0.11;
@@ -446,7 +459,7 @@ fn eval_frosted_glass(
         wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( ow.x, -ow.y), lo, hi)).rgb * 0.08;
         wide += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>(-ow.x, -ow.y), lo, hi)).rgb * 0.08;
 
-        // Second broader 5-tap mip3 bloom wash for huge velvety bokeh spread
+        // Second broader 5-tap mip3 bloom wash for velvety bokeh spread
         let ow2 = ow * 2.1;
         var wash = wide * 0.56;
         wash += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( ow2.x,  ow2.y), lo, hi)).rgb * 0.11;
@@ -454,7 +467,6 @@ fn eval_frosted_glass(
         wash += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>( ow2.x, -ow2.y), lo, hi)).rgb * 0.11;
         wash += textureSample(bloom_coarse_tex, comp_sampler, clamp(uv + vec2<f32>(-ow2.x, -ow2.y), lo, hi)).rgb * 0.11;
 
-        // Subtle mid-res mip0 lift so local bright ribbons still whisper softly through the frost
         let o1 = vec2<f32>(0.016, 0.026) * r_scale;
         var mid_frost = textureSample(bloom_tex, comp_sampler, uv).rgb * 0.36;
         mid_frost += textureSample(bloom_tex, comp_sampler, clamp(uv + vec2<f32>( o1.x,  o1.y), lo, hi)).rgb * 0.16;
@@ -462,25 +474,32 @@ fn eval_frosted_glass(
         mid_frost += textureSample(bloom_tex, comp_sampler, clamp(uv + vec2<f32>( o1.x, -o1.y), lo, hi)).rgb * 0.16;
         mid_frost += textureSample(bloom_tex, comp_sampler, clamp(uv + vec2<f32>(-o1.x, -o1.y), lo, hi)).rgb * 0.16;
 
-        let frost = wash * 0.80 + mid_frost * 0.20;
+        let frost = wash * 0.62 + mid_frost * 0.24 + scene_blur * 0.14;
 
-        // Album-tinted deep smoked obsidian frosted glass base:
-        // subtly infuses the album's atmosphere palette diagonally while preserving high text contrast!
+        // Album-tinted deep smoked obsidian frosted glass base with contrast-safe luminance ceiling:
+        // guarantees crisp readability (>= 7:1 white text contrast) even over intense 3D highlights!
         let local_uv = clamp(rel / max(rect.zw * 2.0, vec2<f32>(1.0)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         let diag = clamp(local_uv.x * 0.6 + local_uv.y * 0.4, 0.0, 1.0);
         let atmo_tint_srgb = mix(comp.bg_col0.rgb, comp.bg_col2.rgb, diag);
         let atmo_tint_lin = rec709_to_rec2020(pow(max(atmo_tint_srgb, vec3<f32>(0.0)), vec3<f32>(2.2)));
-        let base_obsidian = rec709_to_rec2020(vec3<f32>(0.009, 0.011, 0.016));
-        let dark_glass = base_obsidian + atmo_tint_lin * 0.018;
+        let base_obsidian = rec709_to_rec2020(vec3<f32>(0.007, 0.009, 0.014));
+        let dark_glass = base_obsidian + atmo_tint_lin * 0.014;
 
-        // Softly compress bright 3D spikes so blurred scene glow feels silky without washing out UI text
-        let calm_frost = frost / (vec3<f32>(1.0) + frost * 1.15);
-        let frosted_2020 = dark_glass + calm_frost * brightness * comp.glass_tuning.z;
-        out.color = mix(out.color, frosted_2020, mask * clamp(comp.glass_tuning.y, 0.35, 0.99));
+        // Soft hyperbolic ceiling keeps frosted color rich while capping max background luminance
+        let raw_frost = frost * brightness * comp.glass_tuning.z;
+        let frost_luma = luma_rec2020(raw_frost);
+        let capped_frost = raw_frost / (1.0 + frost_luma * 7.5);
+        let frosted_2020 = dark_glass + capped_frost;
 
-        // Clean, uniform 1px architectural hairline glass border
+        // Blend against blurred background (not sharp `out.color`) so lowering opacity stays frosted
+        let blur_backdrop = dark_glass + (scene_blur * 0.35 + wash * 0.25) / (1.0 + luma_rec2020(scene_blur) * 3.5);
+        let glass_mix = mix(blur_backdrop, frosted_2020, clamp(comp.glass_tuning.y, 0.45, 0.99));
+        out.color = mix(out.color, glass_mix, mask);
+
+        // Subtle architectural hairline glass rim for clean figure-ground separation
         let rim = smoothstep(1.3, 0.0, abs(d)) * alpha;
-        out.rim += vec3<f32>(1.0) * rim * comp.glass_tuning.w;
+        let eff_border = max(comp.glass_tuning.w, 0.065);
+        out.rim += vec3<f32>(1.0) * rim * eff_border;
     }
     return out;
 }

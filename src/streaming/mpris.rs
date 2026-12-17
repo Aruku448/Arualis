@@ -199,13 +199,58 @@ mod linux_mpris {
     fn send_mpris_command(conn: &Connection, bus_name: &str, cmd: MprisCommand) {
         match cmd {
             MprisCommand::Raise => {
+                let mut desktop_entry = String::new();
                 if let Ok(proxy) = Proxy::new(
                     conn,
                     bus_name,
                     "/org/mpris/MediaPlayer2",
                     "org.mpris.MediaPlayer2",
                 ) {
+                    if let Ok(entry) = proxy.get_property::<String>("DesktopEntry") {
+                        desktop_entry = entry;
+                    }
                     let _: Result<(), _> = proxy.call("Raise", &());
+                }
+                // Many Linux players (browsers, Electron music apps, Wayland/KWin) ignore or
+                // restrict MPRIS2 `Raise()`. Fall back to desktop launcher / window activation!
+                let candidate = if !desktop_entry.trim().is_empty() {
+                    desktop_entry.trim().to_string()
+                } else {
+                    bus_name
+                        .strip_prefix("org.mpris.MediaPlayer2.")
+                        .unwrap_or(bus_name)
+                        .split('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                };
+                if !candidate.is_empty() {
+                    let entry_desktop = if candidate.ends_with(".desktop") {
+                        candidate.clone()
+                    } else {
+                        format!("{candidate}.desktop")
+                    };
+                    let ok_wmctrl = std::process::Command::new("wmctrl")
+                        .args(["-xa", &candidate])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !ok_wmctrl {
+                        let launched = std::process::Command::new("gtk-launch")
+                            .arg(&entry_desktop)
+                            .spawn()
+                            .is_ok();
+                        if !launched {
+                            let _ = std::process::Command::new("kstart")
+                                .args(["--application", &entry_desktop])
+                                .spawn()
+                                .or_else(|_| {
+                                    std::process::Command::new("kioclient")
+                                        .args(["exec", &entry_desktop])
+                                        .spawn()
+                                });
+                        }
+                    }
                 }
             }
             MprisCommand::SeekTo {
@@ -492,7 +537,39 @@ mod windows_smtc {
                         let _ = op.get();
                     }
                 }
-                MprisCommand::Raise => {}
+                MprisCommand::Raise => {
+                    let app_id = session
+                        .SourceAppUserModelId()
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_else(|_| bus_name.to_string());
+                    let trimmed = app_id.trim();
+                    if !trimmed.is_empty() {
+                        if trimmed.contains('!') {
+                            // UWP / MSIX packaged app (e.g., Spotify, Apple Music)
+                            let target = format!("shell:AppsFolder\\{trimmed}");
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(&target)
+                                .spawn();
+                        } else {
+                            // Classic Win32 desktop app (e.g., cloudmusic.exe, QQMusic.exe, chrome.exe)
+                            let stem = std::path::Path::new(trimmed)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(trimmed)
+                                .replace('\'', "");
+                            if !stem.is_empty() {
+                                let ps = format!(
+                                    "Add-Type -Name W -Namespace N -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int n); [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h);'; \
+                                     $p = Get-Process -Name '{stem}' -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne 0 }} | Select-Object -First 1; \
+                                     if ($p) {{ [N.W]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; [N.W]::SetForegroundWindow($p.MainWindowHandle) | Out-Null }}"
+                                );
+                                let _ = std::process::Command::new("powershell")
+                                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+                                    .spawn();
+                            }
+                        }
+                    }
+                }
             }
         }
 
