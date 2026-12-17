@@ -52,10 +52,11 @@ pub struct SharedAudioControl {
     pub playhead_updated_at: Instant,
     pub pending_seek: Option<usize>,
     pub track_changed: bool,
-    /// Tap-to-Sync audio latency calibration metronome (120 BPM / 500 ms period).
+    /// Tap-to-Sync audio latency calibration metronome (120 BPM / 500 ms, 4/4 accented bar).
     pub calibration_active: bool,
     pub calibration_last_tick: Option<Instant>,
     pub calibration_tick_count: u64,
+    pub calibration_beat_in_bar: u8,
 }
 
 impl Default for SharedAudioControl {
@@ -74,6 +75,7 @@ impl Default for SharedAudioControl {
             calibration_active: false,
             calibration_last_tick: None,
             calibration_tick_count: 0,
+            calibration_beat_in_bar: 0,
         }
     }
 }
@@ -119,7 +121,7 @@ impl AudioEngine {
         *guard = None;
     }
 
-    /// Start the 120 BPM (500 ms period) synthetic click metronome for Tap-to-Sync
+    /// Start the 120 BPM (500 ms period) 4/4 accented click metronome for Tap-to-Sync
     /// Bluetooth/audio-path latency calibration.
     pub fn start_calibration_metronome(&self) {
         self.ensure_output_stream();
@@ -127,6 +129,7 @@ impl AudioEngine {
         ctrl.calibration_active = true;
         ctrl.calibration_last_tick = None;
         ctrl.calibration_tick_count = 0;
+        ctrl.calibration_beat_in_bar = 0;
     }
 
     /// Stop the calibration metronome and release the output stream if no local track is playing.
@@ -141,13 +144,14 @@ impl AudioEngine {
         }
     }
 
-    /// Query calibration metronome state: `(active, last_tick_instant, tick_count)`.
-    pub fn calibration_tick_info(&self) -> (bool, Option<Instant>, u64) {
+    /// Query calibration metronome state: `(active, last_tick_instant, tick_count, beat_in_bar_0_to_3)`.
+    pub fn calibration_tick_info(&self) -> (bool, Option<Instant>, u64, u8) {
         let ctrl = self.lock_control();
         (
             ctrl.calibration_active,
             ctrl.calibration_last_tick,
             ctrl.calibration_tick_count,
+            ctrl.calibration_beat_in_bar,
         )
     }
 
@@ -258,6 +262,7 @@ struct AudioCallbackProcessor {
     calibration_active: bool,
     cal_period_samples: usize,
     cal_sample_pos: usize,
+    cal_beat_idx: u8,
 }
 
 impl AudioCallbackProcessor {
@@ -288,6 +293,7 @@ impl AudioCallbackProcessor {
             calibration_active: false,
             cal_period_samples,
             cal_sample_pos: 0,
+            cal_beat_idx: 0,
         }
     }
 
@@ -310,6 +316,7 @@ impl AudioCallbackProcessor {
             self.dsp.set_config(ctrl.dsp_config);
             if ctrl.calibration_active && !self.calibration_active {
                 self.cal_sample_pos = 0;
+                self.cal_beat_idx = 0;
             }
             self.calibration_active = ctrl.calibration_active;
 
@@ -441,18 +448,39 @@ impl AudioCallbackProcessor {
         }
         let pos = self.cal_sample_pos;
         if pos == 0 {
+            let beat = self.cal_beat_idx;
             if let Ok(mut ctrl) = self.control.try_lock() {
                 ctrl.calibration_last_tick = Some(Instant::now());
                 ctrl.calibration_tick_count = ctrl.calibration_tick_count.wrapping_add(1);
+                ctrl.calibration_beat_in_bar = beat;
             }
         }
-        self.cal_sample_pos = (pos + 1) % self.cal_period_samples;
-        // Crisp 18 ms 1046.5 Hz (C6) woodblock-like ping with fast exponential decay
+        let beat = self.cal_beat_idx;
+        let next_pos = pos + 1;
+        if next_pos >= self.cal_period_samples {
+            self.cal_sample_pos = 0;
+            self.cal_beat_idx = (self.cal_beat_idx + 1) % 4;
+        } else {
+            self.cal_sample_pos = next_pos;
+        }
+        // 4/4 accented woodblock clicks for natural rhythmic prediction (eliminates reaction lag):
+        // Beat 1 (strong): 1318.5 Hz (E6) + warm 329.6 Hz body; Beat 3 (medium): 1046.5 Hz (C6);
+        // Beats 2 & 4 (weak): 880.0 Hz (A5).
         let t = pos as f64 / self.out_rate;
-        if t < 0.018 {
-            let env = (-t * 220.0).exp() * (1.0 - (-t * 2500.0).exp());
-            let tone = (std::f64::consts::TAU * 1046.5 * t).sin();
-            (tone * env * 0.52) as f32
+        let dur = if beat == 0 { 0.024 } else { 0.016 };
+        if t < dur {
+            let env = (-t * if beat == 0 { 165.0 } else { 230.0 }).exp()
+                * (1.0 - (-t * 2800.0).exp());
+            let sig = match beat {
+                0 => {
+                    let hi = (std::f64::consts::TAU * 1318.5 * t).sin();
+                    let body = (std::f64::consts::TAU * 329.6 * t).sin() * 0.45;
+                    (hi + body) * 0.46
+                }
+                2 => (std::f64::consts::TAU * 1046.5 * t).sin() * 0.42,
+                _ => (std::f64::consts::TAU * 880.0 * t).sin() * 0.30,
+            };
+            (sig * env) as f32
         } else {
             0.0
         }

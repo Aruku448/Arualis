@@ -559,11 +559,14 @@ fn soft_pill_btn(ui: &mut egui::Ui, label: &str) -> egui::Response {
         egui::Button::new(
             RichText::new(label)
                 .size(12.0)
-                .color(Color32::from_rgb(236, 242, 252)),
+                .color(Color32::from_rgb(242, 246, 255)),
         )
-        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 14))
+        // Use dark-tinted mid-gray instead of translucent pure white so sRGB->linear HDR blending
+        // stays deep smoked glass instead of washing out to pale gray!
+        .fill(Color32::from_rgba_unmultiplied(118, 126, 146, 26))
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(14)),
+        .corner_radius(CornerRadius::same(18))
+        .min_size(Vec2::new(0.0, 28.0)),
     )
 }
 
@@ -600,13 +603,14 @@ fn draw_category_card(
     let hovered = resp.hovered();
     let p = ui.painter();
 
-    // Borderless soft-rounded squircle surface (ZERO wireframe strokes!)
+    // Borderless large-radius pebble surface tuned for linear-space HDR blending:
+    // dark-tinted mid-gray keeps linear luminance ~0.011 (deep obsidian) instead of pale gray!
     let bg = if hovered {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+        Color32::from_rgba_unmultiplied(142, 152, 176, 36)
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+        Color32::from_rgba_unmultiplied(108, 116, 136, 20)
     };
-    p.rect_filled(rect, CornerRadius::same(16), bg);
+    p.rect_filled(rect, CornerRadius::same(22), bg);
 
     // Soft circular icon well + crisp pure-vector SF-Symbol-style glyph
     let ic = Pos2::new(rect.left() + 26.0, rect.center().y);
@@ -716,7 +720,7 @@ fn draw_category_card(
         Align2::LEFT_CENTER,
         subtitle,
         egui::FontId::new(11.0, FontFamily::Proportional),
-        Color32::from_rgb(182, 192, 212),
+        Color32::from_rgb(206, 216, 234),
     );
 
     // Soft right chevron ›
@@ -780,13 +784,10 @@ fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Colo
 
     let card_frame = || {
         egui::Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-            .stroke(Stroke::new(
-                0.75_f32,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-            ))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(egui::Margin::symmetric(12, 10))
+            .fill(Color32::from_rgba_unmultiplied(108, 116, 136, 22))
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(20))
+            .inner_margin(egui::Margin::symmetric(14, 11))
     };
 
     let draw_perm_row = |ui: &mut egui::Ui,
@@ -929,20 +930,15 @@ fn draw_android_privacy_page(ui: &mut egui::Ui, accent: Color32, muted_col: Colo
     for &(mode, title, tags, desc) in modes {
         let selected = cur_mode == mode;
         let fill = if selected {
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34)
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36)
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-        };
-        let stroke = if selected {
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150))
-        } else {
-            Stroke::new(0.75_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20))
+            Color32::from_rgba_unmultiplied(108, 116, 136, 20)
         };
         let resp = egui::Frame::NONE
             .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(egui::Margin::symmetric(12, 9))
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(20))
+            .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -1032,13 +1028,10 @@ fn draw_audio_sync_page(
 ) {
     let card_frame = || {
         egui::Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 12))
-            .stroke(Stroke::new(
-                0.75_f32,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-            ))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(egui::Margin::symmetric(12, 10))
+            .fill(Color32::from_rgba_unmultiplied(108, 116, 136, 22))
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(20))
+            .inner_margin(egui::Margin::symmetric(14, 11))
     };
 
     // 1. Active output device & current delay
@@ -1072,22 +1065,22 @@ fn draw_audio_sync_page(
 
     ui.add_space(10.0);
 
-    // 2. Tap-to-Sync Interactive Calibration (Option B)
+    // 2. Tap-to-Sync Interactive Calibration (4/4 Accented Bar + Input Latency Compensation)
     ui.label(
-        RichText::new("一 · 听音点按校准（推荐）")
+        RichText::new("一 · 四四拍重音听音校准")
             .size(11.0)
             .strong()
             .color(accent),
     );
     ui.add_space(2.0);
 
-    let (cal_active, last_tick, tick_count) = audio.calibration_tick_info();
+    let (cal_active, last_tick, tick_count, beat_in_bar) = audio.calibration_tick_info();
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         if !cal_active {
             ui.add(
                 egui::Label::new(
-                    RichText::new("播放 120 BPM 滴答节拍，跟着耳机里听到的声音轻点 8 下即可自动测算延迟。")
+                    RichText::new("播放 120 BPM 四四拍（强-弱-次强-弱），跟着重音节奏轻点 8 下即可测出声路延迟。")
                         .size(10.8)
                         .color(muted_col),
                 )
@@ -1098,14 +1091,14 @@ fn draw_audio_sync_page(
                 .add_sized(
                     Vec2::new(ui.available_width(), 38.0),
                     egui::Button::new(
-                        RichText::new("开始听音校准")
+                        RichText::new("开始四四拍校准")
                             .size(12.5)
                             .strong()
                             .color(Color32::from_rgb(14, 16, 24)),
                     )
                     .fill(Color32::from_rgba_unmultiplied(242, 246, 255, 242))
                     .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(14)),
+                    .corner_radius(CornerRadius::same(18)),
                 )
                 .clicked()
             {
@@ -1118,9 +1111,10 @@ fn draw_audio_sync_page(
             const TARGET_TAPS: usize = 8;
             let count = hud.cal_taps_ms.len();
             let pulse = last_tick
-                .map(|t| (1.0 - (t.elapsed().as_secs_f32() / 0.14)).clamp(0.0, 1.0))
+                .map(|t| (1.0 - (t.elapsed().as_secs_f32() / 0.16)).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
 
+            // 4/4 beat bar indicator: Beat 1 (strong) larger & brighter, Beat 3 medium, 2 & 4 soft
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("进度：{count} / {TARGET_TAPS}"))
@@ -1128,10 +1122,34 @@ fn draw_audio_sync_page(
                         .strong()
                         .color(Color32::from_rgb(246, 250, 255)),
                 );
+                ui.add_space(8.0);
+                let (bar_r, _) = ui.allocate_exact_size(Vec2::new(76.0, 18.0), Sense::hover());
+                let bp = ui.painter();
+                for b in 0..4u8 {
+                    let cx = bar_r.left() + 10.0 + b as f32 * 19.0;
+                    let cy = bar_r.center().y;
+                    let active_b = b == beat_in_bar && tick_count > 0;
+                    let base_r = match b {
+                        0 => 5.2,
+                        2 => 4.0,
+                        _ => 3.2,
+                    };
+                    let r = base_r + if active_b { pulse * 2.2 } else { 0.0 };
+                    let col = if active_b {
+                        if b == 0 {
+                            Color32::from_rgb(255, 246, 210)
+                        } else {
+                            accent
+                        }
+                    } else {
+                        Color32::from_rgba_unmultiplied(200, 210, 228, 70)
+                    };
+                    bp.circle_filled(Pos2::new(cx, cy), r, col);
+                }
                 if let Some(last_ms) = hud.cal_last_sample_ms {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("本次 {last_ms:.0} ms"))
+                            RichText::new(format!("净值 {last_ms:.0} ms"))
                                 .size(11.0)
                                 .color(accent),
                         );
@@ -1140,49 +1158,64 @@ fn draw_audio_sync_page(
             });
             ui.add_space(6.0);
 
-            // Large accessible 56pt touch target for accurate rhythmic tapping
             let tap_fill = Color32::from_rgba_unmultiplied(
                 accent.r(),
                 accent.g(),
                 accent.b(),
-                (52.0 + pulse * 68.0) as u8,
+                (44.0 + pulse * if beat_in_bar == 0 { 88.0 } else { 44.0 }) as u8,
             );
+            let tap_label = if beat_in_bar == 0 && tick_count > 0 {
+                "● 重音拍 — 跟随节拍轻点"
+            } else {
+                "跟随四四拍节拍轻点此处"
+            };
             let tap_btn = ui.add_sized(
                 Vec2::new(ui.available_width(), 56.0),
                 egui::Button::new(
-                    RichText::new("听到滴答声时轻点此处")
+                    RichText::new(tap_label)
                         .size(13.5)
                         .strong()
                         .color(Color32::from_rgb(252, 254, 255)),
                 )
                 .fill(tap_fill)
-                .stroke(Stroke::new(1.2_f32, accent))
-                .corner_radius(CornerRadius::same(16)),
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(20)),
             );
 
             if tap_btn.clicked() {
+                scene.trigger_calibration_tap();
                 if let Some(tick_t) = last_tick {
                     if tick_count != hud.cal_last_recorded_tick {
                         hud.cal_last_recorded_tick = tick_count;
                         let raw_ms = tick_t.elapsed().as_secs_f32() * 1000.0;
-                        // Ignore extreme accidental double-taps (< 5 ms) or missed-beat tail (> 460 ms)
-                        if (5.0..=460.0).contains(&raw_ms) {
-                            // Compensate ~20 ms typical touch-reaction overhead for tighter ear lock
-                            let est_ms = (raw_ms - 20.0).clamp(0.0, 450.0);
-                            hud.cal_taps_ms.push(est_ms);
-                            hud.cal_last_sample_ms = Some(est_ms);
+                        // Fold early anticipation taps (> 420 ms = up to 80 ms early before next beat)
+                        let signed_raw_ms = if raw_ms > 420.0 {
+                            raw_ms - 500.0
+                        } else {
+                            raw_ms
+                        };
+                        if (-80.0..=420.0).contains(&signed_raw_ms) {
+                            hud.cal_taps_ms.push(signed_raw_ms);
+                            let net_preview = (signed_raw_ms - scene.config.input_latency_comp_ms)
+                                .clamp(0.0, 450.0);
+                            hud.cal_last_sample_ms = Some(net_preview);
 
                             if hud.cal_taps_ms.len() >= TARGET_TAPS {
                                 let mut sorted = hud.cal_taps_ms.clone();
                                 sorted.sort_by(|a, b| a.total_cmp(b));
                                 // Trim lowest 1 and highest 1 outliers, take median of middle 6
                                 let mid = &sorted[1..sorted.len() - 1];
-                                let median = 0.5 * (mid[mid.len() / 2 - 1] + mid[mid.len() / 2]);
-                                let rounded = (median / 5.0).round() * 5.0;
-                                scene.config.audio_sync_delay_ms = rounded.clamp(0.0, 500.0);
+                                let raw_median =
+                                    0.5 * (mid[mid.len() / 2 - 1] + mid[mid.len() / 2]);
+                                let net = (raw_median - scene.config.input_latency_comp_ms)
+                                    .clamp(0.0, 450.0);
+                                let rounded = (net / 5.0).round() * 5.0;
+                                scene.config.audio_sync_delay_ms = rounded;
                                 audio.stop_calibration_metronome();
-                                hud.status_toast =
-                                    Some(format!("校准完成：声路延迟已设为 {:.0} ms", rounded));
+                                hud.status_toast = Some(format!(
+                                    "校准完成：测得 {:.0}ms − 输入补偿 {:.0}ms = {:.0}ms",
+                                    raw_median, scene.config.input_latency_comp_ms, rounded
+                                ));
                                 hud.cal_taps_ms.clear();
                             }
                         }
@@ -1191,19 +1224,35 @@ fn draw_audio_sync_page(
             }
 
             ui.add_space(6.0);
-            if soft_pill_btn(ui, "停止校准").clicked() {
-                audio.stop_calibration_metronome();
-                hud.cal_taps_ms.clear();
-                hud.cal_last_sample_ms = None;
-            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                if soft_pill_btn(ui, "停止校准").clicked() {
+                    audio.stop_calibration_metronome();
+                    hud.cal_taps_ms.clear();
+                    hud.cal_last_sample_ms = None;
+                }
+                // Let users measure their own input + tap-habit baseline on wired/speaker output!
+                if hud.cal_taps_ms.len() >= 4 && soft_pill_btn(ui, "存为输入延迟基准").clicked() {
+                    let mut sorted = hud.cal_taps_ms.clone();
+                    sorted.sort_by(|a, b| a.total_cmp(b));
+                    let med = sorted[sorted.len() / 2].clamp(0.0, 120.0);
+                    scene.config.input_latency_comp_ms = med.round();
+                    audio.stop_calibration_metronome();
+                    hud.cal_taps_ms.clear();
+                    hud.status_toast = Some(format!(
+                        "已记录输入延迟基准：{:.0} ms",
+                        scene.config.input_latency_comp_ms
+                    ));
+                }
+            });
         }
     });
 
     ui.add_space(10.0);
 
-    // 3. Fine adjustment (+/-5 ms) & presets
+    // 3. Input Latency Compensation & Fine Adjustment
     ui.label(
-        RichText::new("二 · 精细微调与预设")
+        RichText::new("二 · 输入延迟补偿与精细微调")
             .size(11.0)
             .strong()
             .color(accent),
@@ -1217,6 +1266,21 @@ fn draw_audio_sync_page(
                 .step_by(1.0)
                 .suffix(" ms")
                 .text("视觉延后"),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::Slider::new(&mut scene.config.input_latency_comp_ms, 0.0..=120.0)
+                .step_by(1.0)
+                .suffix(" ms")
+                .text("输入延迟补偿"),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new("扣除触控/鼠标与个人打拍延迟（可在外放时点按 4 下后存为基准）。")
+                    .size(10.2)
+                    .color(muted_col),
+            )
+            .wrap(),
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {

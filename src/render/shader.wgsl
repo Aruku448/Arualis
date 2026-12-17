@@ -496,10 +496,9 @@ fn eval_frosted_glass(
         let glass_mix = mix(blur_backdrop, frosted_2020, clamp(comp.glass_tuning.y, 0.45, 0.99));
         out.color = mix(out.color, glass_mix, mask);
 
-        // Subtle architectural hairline glass rim for clean figure-ground separation
+        // Clean, uniform 1px architectural hairline glass border (honors 0.0 = pure borderless!)
         let rim = smoothstep(1.3, 0.0, abs(d)) * alpha;
-        let eff_border = max(comp.glass_tuning.w, 0.065);
-        out.rim += vec3<f32>(1.0) * rim * eff_border;
+        out.rim += vec3<f32>(1.0) * rim * comp.glass_tuning.w;
     }
     return out;
 }

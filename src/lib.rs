@@ -325,6 +325,7 @@ impl ApplicationHandler for App {
                             ctrl.loop_mode = ctrl.loop_mode.next();
                         }
                         KeyCode::KeyA => {
+                            self.scene.trigger_track_sweep(-1.0);
                             if self.streaming.loopback_active {
                                 self.streaming.send_command(MprisCommand::Previous);
                             } else {
@@ -332,6 +333,7 @@ impl ApplicationHandler for App {
                             }
                         }
                         KeyCode::KeyD => {
+                            self.scene.trigger_track_sweep(1.0);
                             if self.streaming.loopback_active {
                                 self.streaming.send_command(MprisCommand::Next);
                             } else {

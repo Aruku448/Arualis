@@ -160,6 +160,9 @@ pub struct VisualConfig {
     /// Audio-output path latency compensation in milliseconds (e.g. 180–280 ms for Bluetooth).
     /// Delays both 3D visuals and synced lyrics together so they align with ear arrival!
     pub audio_sync_delay_ms: f32,
+    /// Input & tap-habit latency baseline subtracted during Tap-to-Sync calibration (ms).
+    /// Default: ~30 ms on Android touchscreens, ~12 ms on desktop mouse/keyboard.
+    pub input_latency_comp_ms: f32,
     // Tunable frosted-glass & sky-canopy appearance parameters
     pub glass_blur_radius: f32,
     pub glass_opacity: f32,
@@ -197,6 +200,7 @@ impl Default for VisualConfig {
             show_translation: true,
             lyric_offset_sec: 0.0,
             audio_sync_delay_ms: 0.0,
+            input_latency_comp_ms: if cfg!(target_os = "android") { 30.0 } else { 12.0 },
             glass_blur_radius: 4.0,
             glass_opacity: 0.98,
             glass_frost_gain: 0.29,
@@ -219,6 +223,77 @@ pub(crate) const HORIZON_ROW_Z: i32 = -34; // z = -23.80 (exact multiple of CELL
 
 /// Manages `MusicDotOldHeights`, 240Hz-substepped 2D wave PDE / continuous cubic advection,
 /// crest spark particles, additive glowing billboard dots, and `CameraSequencer`.
+/// Unified optical-sea interaction & critically-damped camera gimbal bias layer.
+/// Couples UI state, 4/4 calibration beats, idle parameter plucks, track sweeps,
+/// sonar listening pulses, and DSP band focus directly into the 3D wave field and
+/// autonomous camera director without disturbing real music playback or manual orbit.
+struct SeaInteractionState {
+    // 1. Calibration 4/4 beat wave & tap confirmation echo
+    cal_wave_amp: f32,
+    cal_tap_echo: f32,
+    // 2. Idle parameter "virtual pluck" wave
+    pluck_amp: f32,
+    pluck_u: f32,
+    // 3. Directional track-switch breeze sweep (`dir = +1` next right->left, `-1` prev left->right)
+    sweep_prog: f32,
+    sweep_dir: f32,
+    // 4. Listening-enabled outward sonar ring pulse
+    sonar_prog: f32,
+    // 5. Idle deep-sea breathing blend (`0.0` = active music, `1.0` = calm idle tide)
+    idle_blend: f32,
+    // 6. Continuous UI context targets
+    drawer_shift_target: f32,    // 0..1 when right-side desktop/landscape drawer is open
+    preview_elevate_target: f32, // 0..1 when viewing WavePhysics / DspEngine / AudioSync
+    zen_zoom_target: f32,        // 0..1 when in Zen mode
+    inspected_band_u: Option<f32>,
+    // 7. Critically-damped camera bias springs (zero overshoot!)
+    yaw_bias: f32,
+    yaw_vel: f32,
+    pitch_bias: f32,
+    pitch_vel: f32,
+    zoom_bias: f32,
+    zoom_vel: f32,
+    // Short-lived impulse targets that decay cleanly back to 0
+    yaw_impulse: f32,
+    zoom_impulse: f32,
+}
+
+impl Default for SeaInteractionState {
+    fn default() -> Self {
+        Self {
+            cal_wave_amp: 0.0,
+            cal_tap_echo: 0.0,
+            pluck_amp: 0.0,
+            pluck_u: 0.5,
+            sweep_prog: 1.0,
+            sweep_dir: 1.0,
+            sonar_prog: 1.0,
+            idle_blend: 1.0,
+            drawer_shift_target: 0.0,
+            preview_elevate_target: 0.0,
+            zen_zoom_target: 0.0,
+            inspected_band_u: None,
+            yaw_bias: 0.0,
+            yaw_vel: 0.0,
+            pitch_bias: 0.0,
+            pitch_vel: 0.0,
+            zoom_bias: 0.0,
+            zoom_vel: 0.0,
+            yaw_impulse: 0.0,
+            zoom_impulse: 0.0,
+        }
+    }
+}
+
+#[inline]
+fn step_crit_spring(x: &mut f32, v: &mut f32, target: f32, omega: f32, dt: f32) {
+    let x0 = *x - target;
+    let v0 = *v;
+    let e = (-omega * dt).exp();
+    *x = target + (x0 + (v0 + omega * x0) * dt) * e;
+    *v = (v0 - omega * (v0 + omega * x0) * dt) * e;
+}
+
 pub struct VisualizerScene {
     pub config: VisualConfig,
     pub active_bands: usize,
@@ -272,6 +347,7 @@ pub struct VisualizerScene {
     pub user_yaw_offset: f32,
     pub user_pitch_offset: f32,
     pub user_zoom_mul: f32,
+    interaction: SeaInteractionState,
 
     pub dots: Vec<BillboardDot>,
 }
@@ -314,6 +390,7 @@ impl VisualizerScene {
             user_yaw_offset: 0.0,
             user_pitch_offset: 0.0,
             user_zoom_mul: 1.0,
+            interaction: SeaInteractionState::default(),
             dots: Vec::with_capacity(36_000),
         }
     }
@@ -426,6 +503,62 @@ impl VisualizerScene {
             .cut_next_shot(self.smoothed_bpm, self.config.camera_pace);
     }
 
+    /// Update continuous UI context for gentle camera gimbal & sea coupling.
+    pub fn set_ui_interaction_context(
+        &mut self,
+        drawer_right_shift: f32,
+        preview_elevate: bool,
+        zen_mode: bool,
+        inspected_band_u: Option<f32>,
+    ) {
+        self.interaction.drawer_shift_target = drawer_right_shift.clamp(0.0, 1.0);
+        self.interaction.preview_elevate_target = if preview_elevate { 1.0 } else { 0.0 };
+        self.interaction.zen_zoom_target = if zen_mode { 1.0 } else { 0.0 };
+        self.interaction.inspected_band_u = inspected_band_u.map(|u| u.clamp(0.05, 0.95));
+    }
+
+    /// 4/4 calibration beat wave: Beat 1 (strong) gives a full golden crest + subtle camera breath,
+    /// Beat 3 gives a medium wave, Beats 2 & 4 give soft ripples.
+    pub fn trigger_calibration_beat(&mut self, beat_in_bar: u8) {
+        match beat_in_bar {
+            0 => {
+                self.interaction.cal_wave_amp = 0.72;
+                self.interaction.zoom_impulse = -0.022;
+            }
+            2 => {
+                self.interaction.cal_wave_amp = 0.40;
+            }
+            _ => {
+                self.interaction.cal_wave_amp = 0.22;
+            }
+        }
+    }
+
+    /// Tactile confirmation ripple on the sea whenever the user taps during calibration.
+    pub fn trigger_calibration_tap(&mut self) {
+        self.interaction.cal_tap_echo = 0.34;
+    }
+
+    /// Gentle virtual pluck when adjusting wave/DSP sliders while idle so changes are immediately visible.
+    pub fn trigger_param_pluck(&mut self, strength: f32) {
+        let s = strength.clamp(0.15, 0.65);
+        self.interaction.pluck_amp = self.interaction.pluck_amp.max(s);
+        self.interaction.pluck_u = 0.5 + (self.time * 2.3).sin() * 0.14;
+    }
+
+    /// Directional breeze sweep & subtle camera yaw glide on track switch (`dir > 0`: Next, `< 0`: Prev).
+    pub fn trigger_track_sweep(&mut self, dir: f32) {
+        self.interaction.sweep_prog = 0.0;
+        self.interaction.sweep_dir = if dir >= 0.0 { 1.0 } else { -1.0 };
+        self.interaction.yaw_impulse = self.interaction.sweep_dir * 0.044;
+    }
+
+    /// Outward sonar ring pulse & gentle camera breath when starting live audio listening.
+    pub fn trigger_sonar_pulse(&mut self) {
+        self.interaction.sonar_prog = 0.0;
+        self.interaction.zoom_impulse = 0.028;
+    }
+
     pub fn update(
         &mut self,
         dt: f32,
@@ -493,6 +626,86 @@ impl VisualizerScene {
             // Suppress noise floor & silent outer bands cleanly
             let gated = if raw < 0.025 { 0.0 } else { raw };
             driver[c] = gated * edge_win;
+        }
+
+        // 2b. Step unified optical-sea interactions (idle deep-sea tide, 4/4 calibration waves,
+        // virtual parameter plucks, directional track sweep, sonar pulse, DSP band spotlight)
+        let is_quiet = metrics.rms < 0.008 && metrics.peak < 0.025;
+        let idle_target = if is_quiet { 1.0 } else { 0.0 };
+        let idle_rate = if is_quiet { 0.75 } else { 4.2 };
+        self.interaction.idle_blend +=
+            (idle_target - self.interaction.idle_blend) * (1.0 - (-dt * idle_rate).exp());
+
+        self.interaction.cal_wave_amp *= (-dt * 4.8).exp();
+        self.interaction.cal_tap_echo *= (-dt * 6.5).exp();
+        self.interaction.pluck_amp *= (-dt * 3.2).exp();
+        if self.interaction.sweep_prog < 1.0 {
+            self.interaction.sweep_prog = (self.interaction.sweep_prog + dt / 0.72).min(1.0);
+        }
+        if self.interaction.sonar_prog < 1.0 {
+            self.interaction.sonar_prog = (self.interaction.sonar_prog + dt / 0.90).min(1.0);
+        }
+
+        let ib = self.interaction.idle_blend;
+        let cal_a = self.interaction.cal_wave_amp;
+        let tap_a = self.interaction.cal_tap_echo;
+        let pluck_a = self.interaction.pluck_amp * ib.max(0.25);
+        let pluck_u = self.interaction.pluck_u;
+        let sweep_p = self.interaction.sweep_prog;
+        let sweep_dir = self.interaction.sweep_dir;
+        let sonar_p = self.interaction.sonar_prog;
+        let band_u = self.interaction.inspected_band_u;
+
+        for c in 0..FIELD_COLS {
+            let u = c as f32 / (FIELD_COLS - 1) as f32;
+            let edge_win = smoothstep_f32(0.04, 0.18, u) * smoothstep_f32(0.04, 0.18, 1.0 - u);
+            let mut add = 0.0_f32;
+
+            // Calm deep-sea breathing tide when paused/idle (~8s cycle, ultra-subtle!)
+            if ib > 0.02 {
+                let tide1 = (u * std::f32::consts::TAU * 1.5 - self.time * 0.78).sin() * 0.5 + 0.5;
+                let tide2 = (u * std::f32::consts::TAU * 2.5 + self.time * 0.52).cos() * 0.5 + 0.5;
+                let breathe = (self.time * 0.75).sin() * 0.35 + 0.65;
+                add += (0.024 + 0.032 * tide1 * tide2) * breathe * ib;
+            }
+            // 4/4 calibration accented center wave + twin tap echo ripples
+            if cal_a > 0.005 {
+                let d = (u - 0.5) / 0.14;
+                add += cal_a * (-d * d).exp();
+            }
+            if tap_a > 0.005 {
+                let d1 = (u - 0.36) / 0.07;
+                let d2 = (u - 0.64) / 0.07;
+                add += tap_a * ((-d1 * d1).exp() + (-d2 * d2).exp());
+            }
+            // Idle parameter "virtual pluck" single-crest test wave
+            if pluck_a > 0.005 {
+                let d = (u - pluck_u) / 0.095;
+                add += pluck_a * (-d * d).exp();
+            }
+            // Directional track-switch breeze wave
+            if sweep_p < 0.995 {
+                let head = if sweep_dir > 0.0 { 1.0 - sweep_p } else { sweep_p };
+                let d = (u - head) / 0.085;
+                let env = (sweep_p * std::f32::consts::PI).sin();
+                add += 0.32 * env * (-d * d).exp();
+            }
+            // Outward sonar ring pulse on listening start
+            if sonar_p < 0.995 {
+                let r = sonar_p * 0.46;
+                let dist = ((u - 0.5).abs() - r) / 0.045;
+                let env = (1.0 - sonar_p) * (sonar_p * 6.0).min(1.0);
+                add += 0.42 * env * (-dist * dist).exp();
+            }
+            // DSP inspected-band spatial spotlight ridge
+            if let Some(bu) = band_u {
+                let d = (u - bu) / 0.022;
+                add += 0.24 * (-d * d).exp();
+            }
+
+            if add > 0.0 {
+                driver[c] = (driver[c] + add * edge_win).min(1.05);
+            }
         }
 
         // Smoothly cross-fade album-cover stops, 32×32 scanline grid, and deep sky tint (~1.4s)
@@ -636,9 +849,52 @@ impl VisualizerScene {
             }
         }
 
+        // Step critically-damped camera gimbal interaction biases (zero overshoot!)
+        self.interaction.yaw_impulse *= (-dt * 4.5).exp();
+        self.interaction.zoom_impulse *= (-dt * 7.5).exp();
+        let band_yaw = self
+            .interaction
+            .inspected_band_u
+            .map(|u| (u - 0.5) * 0.10)
+            .unwrap_or(0.0);
+        let target_yaw_bias =
+            -0.052 * self.interaction.drawer_shift_target + band_yaw + self.interaction.yaw_impulse;
+        let target_pitch_bias = 0.070 * self.interaction.preview_elevate_target;
+        let target_zoom_bias = 0.060 * self.interaction.preview_elevate_target
+            - 0.060 * self.interaction.zen_zoom_target
+            + self.interaction.zoom_impulse;
+
+        step_crit_spring(
+            &mut self.interaction.yaw_bias,
+            &mut self.interaction.yaw_vel,
+            target_yaw_bias,
+            5.8,
+            dt,
+        );
+        step_crit_spring(
+            &mut self.interaction.pitch_bias,
+            &mut self.interaction.pitch_vel,
+            target_pitch_bias,
+            5.2,
+            dt,
+        );
+        step_crit_spring(
+            &mut self.interaction.zoom_bias,
+            &mut self.interaction.zoom_vel,
+            target_zoom_bias,
+            6.5,
+            dt,
+        );
+
+        // Slow camera drift gracefully to 28% speed during quiet deep-sea idle breathing
+        let cam_dt = dt * (1.0 - 0.72 * self.interaction.idle_blend);
+        let eff_yaw = self.user_yaw_offset + self.interaction.yaw_bias;
+        let eff_pitch = self.user_pitch_offset + self.interaction.pitch_bias;
+        let eff_zoom = (self.user_zoom_mul * (1.0 + self.interaction.zoom_bias)).clamp(0.72, 1.45);
+
         let z_horizon = HORIZON_ROW_Z as f32 * CELL_Z;
         let desired_pose = self.director.step(
-            dt,
+            cam_dt,
             self.time,
             self.config.camera_pace,
             self.smoothed_bpm,
@@ -651,9 +907,9 @@ impl VisualizerScene {
             track_progress,
             z_horizon,
             user_interacting,
-            self.user_yaw_offset,
-            self.user_pitch_offset,
-            self.user_zoom_mul,
+            eff_yaw,
+            eff_pitch,
+            eff_zoom,
         );
         let min_y_clearance = if self.config.layout == VisualLayout::Ac8HorizonField {
             self.sample_field_height_at(desired_pose.pos.x, desired_pose.pos.z) + 1.85

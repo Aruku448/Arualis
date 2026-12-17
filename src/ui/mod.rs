@@ -95,6 +95,10 @@ pub struct HudState {
     pub cal_taps_ms: Vec<f32>,
     pub cal_last_recorded_tick: u64,
     pub cal_last_sample_ms: Option<f32>,
+    cal_last_visual_tick: u64,
+    last_palette_seen: Option<ColorPalette>,
+    last_param_hash: u64,
+    last_pluck_at: Instant,
     #[cfg(target_os = "android")]
     loopback_enabled_at: Option<Instant>,
 }
@@ -172,6 +176,10 @@ impl Default for HudState {
             cal_taps_ms: Vec::new(),
             cal_last_recorded_tick: 0,
             cal_last_sample_ms: None,
+            cal_last_visual_tick: 0,
+            last_palette_seen: None,
+            last_param_hash: 0,
+            last_pluck_at: Instant::now(),
             #[cfg(target_os = "android")]
             loopback_enabled_at: None,
         }
@@ -537,14 +545,56 @@ pub fn draw_hud(
     }
 
     // Auto-stop the calibration metronome if the user leaves the AudioSync subpage or closes the drawer
+    let (cal_active, _, cal_tick_count, cal_beat_in_bar) = audio.calibration_tick_info();
     if (!hud.drawer_open
         || hud.drawer_tab != DrawerTab::Studio
         || hud.settings_page != SettingsPage::AudioSync)
-        && audio.calibration_tick_info().0
+        && cal_active
     {
         audio.stop_calibration_metronome();
         hud.cal_taps_ms.clear();
         hud.cal_last_sample_ms = None;
+    } else if cal_active && cal_tick_count > 0 && cal_tick_count != hud.cal_last_visual_tick {
+        hud.cal_last_visual_tick = cal_tick_count;
+        scene.trigger_calibration_beat(cal_beat_in_bar);
+    }
+
+    // Trigger radial color-infusion ripple from the right settings drawer whenever user switches palette
+    if let Some(prev_pal) = hud.last_palette_seen {
+        if prev_pal != scene.config.palette {
+            hud.ripple_prog = 0.0;
+            hud.ripple_origin = [0.82, 0.45];
+            hud.ripple_scale = 0.85;
+            scene.trigger_param_pluck(0.32);
+        }
+    }
+    hud.last_palette_seen = Some(scene.config.palette);
+
+    // Detect wave/optical parameter tweaks while idle -> inject throttled virtual pluck wave!
+    {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for bits in [
+            scene.config.wave_speed.to_bits() as u64,
+            scene.config.height_scale.to_bits() as u64,
+            scene.config.spatial_decay.to_bits() as u64,
+            scene.config.attack_tau.to_bits() as u64,
+            scene.config.decay_tau.to_bits() as u64,
+            scene.config.bloom_intensity.to_bits() as u64,
+            scene.config.brightness_gain.to_bits() as u64,
+            scene.config.layout as u64,
+            scene.config.wave_physics as u64,
+        ] {
+            h ^= bits;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        if hud.last_param_hash != 0
+            && h != hud.last_param_hash
+            && hud.last_pluck_at.elapsed().as_secs_f32() > 0.18
+        {
+            hud.last_pluck_at = Instant::now();
+            scene.trigger_param_pluck(0.46);
+        }
+        hud.last_param_hash = h;
     }
     let is_streaming = streaming.loopback_active;
 
@@ -700,6 +750,27 @@ pub fn draw_hud(
     } else {
         (screen.width() - da_eased * (drawer_w + 26.0)).max(360.0)
     };
+
+    // Feed continuous UI context to the 3D optical sea & critically-damped camera gimbal
+    let drawer_right_shift = if is_compact { 0.0 } else { da_eased };
+    let in_studio = hud.drawer_open && hud.drawer_tab == DrawerTab::Studio && !hud.zen_mode;
+    let preview_elevate = in_studio
+        && matches!(
+            hud.settings_page,
+            SettingsPage::WavePhysics | SettingsPage::DspEngine | SettingsPage::AudioSync
+        );
+    let inspected_band_u = if in_studio && hud.settings_page == SettingsPage::DspEngine {
+        let denom = metrics.active_bands.saturating_sub(1).max(1) as f32;
+        Some((hud.inspected_band as f32 / denom).clamp(0.05, 0.95))
+    } else {
+        None
+    };
+    scene.set_ui_interaction_context(
+        drawer_right_shift,
+        preview_elevate,
+        hud.zen_mode,
+        inspected_band_u,
+    );
 
     // Musical BPM & Energy-Aware Upper-Sky Stage Choreography (`stage_mix`: 0.0 = Lyrics, 1.0 = Album Showcase):
     // 1) Instrumental / No-lyrics tracks: opening title card for 16 beats (6.5s..10.5s), then pure 3D wave
@@ -1715,6 +1786,7 @@ pub fn draw_hud(
                                         .on_hover_text("上一首 (A)")
                                         .clicked()
                                     {
+                                        scene.trigger_track_sweep(-1.0);
                                         if is_streaming {
                                             streaming.send_command(MprisCommand::Previous);
                                         } else {
@@ -1745,6 +1817,7 @@ pub fn draw_hud(
                                         .on_hover_text("下一首 (D)")
                                         .clicked()
                                     {
+                                        scene.trigger_track_sweep(1.0);
                                         if is_streaming {
                                             streaming.send_command(MprisCommand::Next);
                                         } else {
@@ -1824,6 +1897,7 @@ pub fn draw_hud(
                                         Ok(msg) => {
                                             scene.config.palette = ColorPalette::CoverAuto;
                                             hud.status_toast = Some(msg);
+                                            scene.trigger_sonar_pulse();
                                             #[cfg(target_os = "android")]
                                             {
                                                 hud.loopback_enabled_at = Some(Instant::now());
@@ -2023,11 +2097,11 @@ pub fn draw_hud(
                             ui.set_max_width(drawer_inner.width() - 8.0);
                             match hud.drawer_tab {
                             DrawerTab::Queue => {
-                                // Borderless soft-rounded source card
+                                // Borderless large-radius source card (HDR-safe dark-tinted fill)
                                 egui::Frame::NONE
-                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, (da * 12.0) as u8))
+                                    .fill(Color32::from_rgba_unmultiplied(108, 116, 136, (da * 22.0) as u8))
                                     .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(16))
+                                    .corner_radius(CornerRadius::same(20))
                                     .inner_margin(egui::Margin::symmetric(14, 12))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
