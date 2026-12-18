@@ -20,7 +20,16 @@ pub use loopback::SystemLoopbackCapture;
 pub use lyrics::SyncedLyrics;
 pub use mpris::{MprisCommand, MprisTrackInfo};
 
-/// Snapshot of live streaming metadata, album-cover atmosphere, and synced lyrics.
+/// Only local tracks have a complete waveform. A missing lyric result alone
+/// does not establish that a track is instrumental.
+#[derive(Clone, Copy, Default)]
+pub struct LocalCoverCues {
+    pub quiet_window: Option<(f64, f64)>,
+    pub fade_start: Option<f64>,
+    pub instrumental: bool,
+}
+
+/// Metadata, album art and timed lyrics for the active source.
 #[derive(Clone, Default)]
 pub struct StreamingSnapshot {
     pub track: Option<MprisTrackInfo>,
@@ -29,6 +38,7 @@ pub struct StreamingSnapshot {
     pub atmosphere: CoverAtmosphere,
     pub atmosphere_version: u64,
     pub lyrics: Arc<SyncedLyrics>,
+    pub local_cues: Option<LocalCoverCues>,
 }
 
 /// Manages background MPRIS2 polling, async cover-art color extraction, synced lyrics
@@ -167,8 +177,21 @@ impl StreamingHub {
         let key = format!("local|{}|{}|{}", track.title, track.artist, track.album);
         let seed = fnv1a_hash(&key);
 
+        let clues = detective::TrackClues::analyze(
+            &track.title,
+            &track.artist,
+            &track.album,
+            "",
+            track.source_path.as_deref(),
+        );
+        let (quiet_window, fade_start) = track.thumbnail.cover_cues(track.duration_sec());
         {
             let mut snap = self.local_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            snap.local_cues = Some(LocalCoverCues {
+                quiet_window,
+                fade_start,
+                instrumental: clues.is_instrumental,
+            });
             snap.track_version = my_epoch;
             snap.track_seed = seed;
             snap.lyrics = Arc::new(SyncedLyrics::default());
@@ -177,13 +200,6 @@ impl StreamingHub {
         }
 
         // 1. Background cover-art resolution (embedded -> sidecar -> Detective online + album LRU cache)
-        let clues = detective::TrackClues::analyze(
-            &track.title,
-            &track.artist,
-            &track.album,
-            "",
-            track.source_path.as_deref(),
-        );
         let embedded_cover = track.embedded_cover.clone();
         let src_path = track.source_path.clone();
         let dur_c = track.duration_sec();
@@ -259,6 +275,9 @@ impl StreamingHub {
             {
                 let mut snap = snap_l.lock().unwrap_or_else(|e| e.into_inner());
                 if epoch_l.load(Ordering::Relaxed) == my_epoch {
+                    if let Some(cues) = &mut snap.local_cues {
+                        cues.instrumental |= lrc.is_instrumental_notice();
+                    }
                     snap.lyrics = Arc::new(lrc.clone());
                 } else {
                     return;

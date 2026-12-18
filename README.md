@@ -75,9 +75,18 @@ cargo run --release --features onnx-align -- /path/to/track.flac
 | `C` | 重置手动相机偏移 |
 | `P` / `M` | 打开控制中心（播放队列 / 声学与视觉设置） |
 | `L` | 打开本地音频文件 |
-| `H` | 切换无界面禅模式 |
+| `F11` / `Esc` | 桌面端切换全屏 / 退出全屏。静置 2 秒后隐藏光标并淡出控制栏，移动鼠标唤回 |
+| `H` | 切换禅模式，窗口和全屏下均可用 |
 | 鼠标拖拽 / 滚轮 | 限定范围内自由旋转与缩放（松手 2.8 秒后自动恢复导演运镜） |
 | 左键 / 右键专辑封面 | 拉起当前媒体源 / 复制曲目信息 |
+
+---
+
+## 本地测试
+
+运行 `cargo test --locked`，或加上 `--features onnx-align` 测试模型版。安装 SenseVoice 模型后，测试会自动包含真实推理。
+
+切歌和队列逻辑在 [playlist.rs](src/audio/playlist.rs)，封面与歌词的切换时机在 [stage.rs](src/ui/stage.rs)。两处都可以脱离窗口和声卡单独测试。
 
 ---
 

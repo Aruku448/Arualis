@@ -1052,12 +1052,7 @@ pub fn run_export(args: ExportArgs) {
             &mut vocal_det,
             &mut mono_buf,
         );
-        let lyric_phrase = lyrics.active_index_at(t_sec).map(|idx| {
-            let line = &lyrics.lines[idx];
-            let p = ((t_sec - line.time_sec) / (line.end_sec - line.time_sec).max(0.25))
-                .clamp(0.0, 1.0) as f32;
-            (idx, p)
-        });
+        let lyric_phrase = lyrics.active_phrase_at(t_sec);
         scene.update(
             dt,
             &metrics,

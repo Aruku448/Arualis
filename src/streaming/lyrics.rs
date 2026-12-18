@@ -30,6 +30,43 @@ pub struct SyncedLyrics {
 }
 
 impl SyncedLyrics {
+    /// Return the original timed lines used to determine the stage display.
+    pub fn stage_lines(&self) -> &[LyricLine] {
+        self.stage_slice().1
+    }
+
+    fn stage_slice(&self) -> (usize, &[LyricLine]) {
+        let (start, lines) = self.without_edge_credits();
+        if is_only_instrumental_notice(lines) {
+            (start, &[])
+        } else {
+            (start, lines)
+        }
+    }
+
+    /// Check if the lyric data explicitly labels the track as instrumental.
+    pub fn is_instrumental_notice(&self) -> bool {
+        is_only_instrumental_notice(self.without_edge_credits().1)
+    }
+
+    fn without_edge_credits(&self) -> (usize, &[LyricLine]) {
+        let mut lines = self.lines.as_slice();
+        while let Some((first, rest)) = lines.split_first() {
+            if !is_stage_credit(&first.text) {
+                break;
+            }
+            lines = rest;
+        }
+        let start = self.lines.len() - lines.len();
+        while let Some((last, rest)) = lines.split_last() {
+            if !is_stage_credit(&last.text) {
+                break;
+            }
+            lines = rest;
+        }
+        (start, lines)
+    }
+
     /// Return the active line index at playback timestamp `pos_sec`, if playback has reached line 0.
     pub fn active_index_at(&self, pos_sec: f64) -> Option<usize> {
         if self.lines.is_empty() {
@@ -39,15 +76,32 @@ impl SyncedLyrics {
         if idx == 0 { None } else { Some(idx - 1) }
     }
 
-    /// Return `(active_line_index, gap_since_prev_line_sec)` for lyric-phrase camera choreography.
+    /// Return the original line index and the preceding silence in seconds for camera choreography.
     pub fn active_phrase_at(&self, pos_sec: f64) -> Option<(usize, f32)> {
-        let cur_i = self.active_index_at(pos_sec)?;
-        let gap = if cur_i > 0 {
-            (self.lines[cur_i].time_sec - self.lines[cur_i - 1].time_sec).max(0.0) as f32
-        } else {
-            4.5
+        if !pos_sec.is_finite() {
+            return None;
+        }
+        let (first_i, lines) = self.stage_slice();
+        let cur_i = lines
+            .partition_point(|line| line.time_sec <= pos_sec + 0.03)
+            .checked_sub(1)?;
+        let cur = &lines[cur_i];
+        let timed_end = |line: &LyricLine| {
+            (line.time_sec.is_finite() && line.end_sec.is_finite() && line.end_sec > line.time_sec)
+                .then_some(line.end_sec)
         };
-        Some((cur_i, gap))
+        let end_sec = timed_end(cur).unwrap_or(cur.time_sec + 6.5);
+        if !cur.time_sec.is_finite() || pos_sec > end_sec {
+            return None;
+        }
+
+        let gap = lines[..cur_i]
+            .last()
+            .and_then(timed_end)
+            .map(|prev_end| (cur.time_sec - prev_end).max(0.0) as f32)
+            .filter(|gap| gap.is_finite())
+            .unwrap_or(0.0);
+        Some((first_i + cur_i, gap))
     }
 
     /// Check if playback is currently inside an instrumental intro/interlude gap (`>= 4.5s`)
@@ -1410,9 +1464,134 @@ fn is_credit_metadata_line(text: &str) -> bool {
     prefixes.iter().any(|p| text.starts_with(p))
 }
 
+fn is_stage_credit(text: &str) -> bool {
+    let Some((role, name)) = text.split_once([':', '：']) else {
+        return false;
+    };
+    if name.trim().is_empty() {
+        return false;
+    }
+    let role = role.trim();
+    matches!(
+        role,
+        "作词"
+            | "作詞"
+            | "作曲"
+            | "编曲"
+            | "編曲"
+            | "演唱"
+            | "制作人"
+            | "製作人"
+            | "混音"
+            | "母带"
+            | "母帶"
+    ) || [
+        "Arranger",
+        "Arrangement",
+        "Composer",
+        "Lyricist",
+        "Lyrics",
+        "Lyrics by",
+        "Vocal",
+        "Vocals",
+        "Producer",
+        "Mixing",
+        "Mastering",
+    ]
+    .iter()
+    .any(|credit| role.eq_ignore_ascii_case(credit))
+}
+
+fn is_only_instrumental_notice(lines: &[LyricLine]) -> bool {
+    !lines.is_empty()
+        && lines.iter().all(|line| {
+            let text = line.text.trim().trim_end_matches(['。', '！', '.', '!']);
+            text.eq_ignore_ascii_case("(Instrumental)")
+                || text.eq_ignore_ascii_case("[Instrumental]")
+                || text
+                    .split_once([',', '，'])
+                    .is_some_and(|(kind, invitation)| {
+                        matches!(
+                            (kind.trim(), invitation.trim()),
+                            ("纯音乐", "请欣赏") | ("純音樂", "請欣賞")
+                        )
+                    })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_lines_trim_only_edge_credits() {
+        let lyrics = parse_lrc(
+            "[00:01]Arranger： Maurits\n\
+             [00:02]vOcAlS : XXX\n\
+             [00:03]作詞　： 林\n\
+             [00:12]Listen: the tide is turning\n\
+             [00:14]Vocals: XXX\n\
+             [00:16]Still singing\n\
+             [00:18]混音：林",
+        );
+        let lines = lyrics.stage_lines();
+        assert_eq!(lyrics.lines.len(), 7);
+        assert_eq!(lines.len(), 3);
+        assert!(std::ptr::eq(&lines[0], &lyrics.lines[3]));
+        assert_eq!(lines[0].time_sec, 12.0);
+        assert_eq!(lines[1].text, "Vocals: XXX");
+        assert_eq!(lines[2].text, "Still singing");
+    }
+
+    #[test]
+    fn stage_lines_distinguish_instrumental_notice_from_missing_lyrics() {
+        let instrumental =
+            parse_lrc("[00:01]Arranger: Maurits\n[00:02]纯音乐，请欣赏\n[00:03]純音樂, 請欣賞。");
+        assert!(instrumental.is_instrumental_notice());
+        assert!(instrumental.stage_lines().is_empty());
+
+        let credits = parse_lrc("[00:01]Arranger: Maurits");
+        assert!(!credits.is_instrumental_notice());
+        assert!(credits.stage_lines().is_empty());
+        assert!(!SyncedLyrics::default().is_instrumental_notice());
+
+        let lyric = parse_lrc("[00:01]纯音乐，请欣赏\n[00:02]Hear me sing");
+        assert!(!lyric.is_instrumental_notice());
+        assert_eq!(lyric.stage_lines().len(), 2);
+    }
+
+    #[test]
+    fn active_phrase_preserves_index_and_uses_the_silence_before_each_line() {
+        let mut lyrics = parse_lrc(
+            "[00:01]Arranger: Maurits\n[00:03]Hold this note\n[00:16]Hear me sing\n[00:20]Vocals: XXX",
+        );
+        lyrics.lines[1].end_sec = 13.0;
+        lyrics.lines[2].end_sec = 23.0;
+
+        assert_eq!(lyrics.active_phrase_at(2.0), None);
+        assert_eq!(lyrics.active_phrase_at(12.0), Some((1, 0.0)));
+        assert_eq!(lyrics.active_phrase_at(14.0), None);
+        assert_eq!(lyrics.active_phrase_at(16.0), Some((2, 3.0)));
+        assert_eq!(lyrics.active_phrase_at(21.0), Some((2, 3.0)));
+        assert_eq!(lyrics.active_phrase_at(24.0), None);
+        assert_eq!(lyrics.active_index_at(24.0), Some(3));
+    }
+
+    #[test]
+    fn active_phrase_ignores_instrumental_notices_and_unusable_gaps() {
+        let instrumental = parse_lrc("[00:01]纯音乐，请欣赏");
+        assert_eq!(instrumental.active_phrase_at(2.0), None);
+
+        let mut lyrics = parse_lrc("[00:01]Hold this note\n[00:10]Hear me sing");
+        lyrics.lines[0].end_sec = 12.0;
+        assert_eq!(lyrics.active_phrase_at(11.0), Some((1, 0.0)));
+
+        lyrics.lines[0].end_sec = 0.0;
+        lyrics.lines[1].end_sec = f64::INFINITY;
+        assert_eq!(lyrics.active_phrase_at(11.0), Some((1, 0.0)));
+        assert_eq!(lyrics.active_phrase_at(17.0), None);
+        assert_eq!(lyrics.active_phrase_at(f64::INFINITY), None);
+    }
 
     #[test]
     fn test_parse_netease_and_enhanced_lrc() {

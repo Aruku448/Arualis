@@ -142,21 +142,29 @@ mod linux_mpris {
 
     pub struct LinuxMprisBackend {
         conn: Connection,
+        last_bus: String,
     }
 
     impl LinuxMprisBackend {
         pub fn connect() -> Option<Self> {
             match Connection::session() {
-                Ok(conn) => Some(Self { conn }),
+                Ok(conn) => Some(Self {
+                    conn,
+                    last_bus: String::new(),
+                }),
                 Err(e) => {
-                    log::warn!("D-Bus session unavailable ({e}); MPRIS streaming metadata disabled.");
+                    log::warn!(
+                        "D-Bus session unavailable ({e}); MPRIS streaming metadata disabled."
+                    );
                     None
                 }
             }
         }
 
         pub fn poll_active(&mut self) -> Option<MprisTrackInfo> {
-            poll_active_mpris(&self.conn)
+            let info = poll_active_mpris(&self.conn, &self.last_bus)?;
+            self.last_bus.clone_from(&info.bus_name);
+            Some(info)
         }
 
         pub fn send_command(&self, bus_name: &str, cmd: MprisCommand) {
@@ -166,7 +174,7 @@ mod linux_mpris {
 
     /// Poll the user's session D-Bus for active `org.mpris.MediaPlayer2.*` players,
     /// prioritizing any player currently in `Playing` state.
-    fn poll_active_mpris(conn: &Connection) -> Option<MprisTrackInfo> {
+    fn poll_active_mpris(conn: &Connection, last_bus: &str) -> Option<MprisTrackInfo> {
         let dbus = Proxy::new(
             conn,
             "org.freedesktop.DBus",
@@ -176,24 +184,65 @@ mod linux_mpris {
         .ok()?;
 
         let names: Vec<String> = dbus.call("ListNames", &()).ok()?;
-        let players: Vec<String> = names
-            .into_iter()
+        let players = names
+            .iter()
             .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
-            .collect();
+            .filter_map(|name| read_player_info(conn, name));
+        select_player(players, last_bus)
+    }
 
-        let mut fallback: Option<MprisTrackInfo> = None;
-
-        for bus_name in players {
-            if let Some(info) = read_player_info(conn, &bus_name) {
-                if info.is_playing {
-                    return Some(info);
-                }
-                if fallback.is_none() {
-                    fallback = Some(info);
-                }
+    // D-Bus enumeration order is unrelated to playback. Keep the paused
+    // session for both the cover and the next transport command.
+    fn select_player(
+        players: impl Iterator<Item = (MprisTrackInfo, bool)>,
+        last_bus: &str,
+    ) -> Option<MprisTrackInfo> {
+        let mut fallback = None;
+        for (info, paused) in players {
+            if info.is_playing {
+                return Some(info);
+            }
+            let rank = (paused, info.bus_name == last_bus, !info.title.is_empty());
+            if fallback.as_ref().is_none_or(|(best, _)| rank > *best) {
+                fallback = Some((rank, info));
             }
         }
-        fallback
+        fallback.map(|(_, info)| info)
+    }
+
+    #[test]
+    fn pause_keeps_cover_and_transport_target_until_another_player_starts() {
+        let player = |name: &str, status: &str, title: &str| {
+            let info = MprisTrackInfo {
+                bus_name: name.into(),
+                player_name: name.into(),
+                track_id: String::new(),
+                is_playing: status == "Playing",
+                title: title.into(),
+                artist: String::new(),
+                album: String::new(),
+                art_url: format!("file:///{name}"),
+                art_bytes: None,
+                mpris_url: String::new(),
+                length_sec: 0.0,
+                position_sec: 0.0,
+                playback_rate: 1.0,
+                captured_at: Instant::now(),
+            };
+            (info, status == "Paused")
+        };
+        let music = player("music", "Paused", "Song");
+        let stopped = player("browser", "Stopped", "");
+        let paused = player("browser", "Paused", "Video");
+        for (other, previous) in [(stopped, ""), (paused, "music")] {
+            let selected = select_player([other, music.clone()].into_iter(), previous).unwrap();
+            assert_eq!(selected.bus_name, "music");
+            assert_eq!(selected.title, "Song");
+            assert_eq!(selected.art_url, "file:///music");
+        }
+        let playing = player("browser", "Playing", "Video");
+        let selected = select_player([music, playing].into_iter(), "music").unwrap();
+        assert_eq!(selected.bus_name, "browser");
     }
 
     fn send_mpris_command(conn: &Connection, bus_name: &str, cmd: MprisCommand) {
@@ -295,7 +344,10 @@ mod linux_mpris {
         }
     }
 
-    fn read_player_info(conn: &Connection, bus_name: &str) -> Option<MprisTrackInfo> {
+    fn read_player_info(
+        conn: &Connection,
+        bus_name: &str,
+    ) -> Option<(MprisTrackInfo, bool)> {
         let proxy = Proxy::new(
             conn,
             bus_name,
@@ -328,7 +380,7 @@ mod linux_mpris {
             .unwrap_or("Player")
             .to_string();
 
-        Some(MprisTrackInfo {
+        let info = MprisTrackInfo {
             bus_name: bus_name.to_string(),
             player_name,
             track_id,
@@ -343,7 +395,8 @@ mod linux_mpris {
             position_sec: (position_us.max(0) as f64) / 1_000_000.0,
             playback_rate: 1.0,
             captured_at: Instant::now(),
-        })
+        };
+        Some((info, status == "Paused"))
     }
 
     fn get_track_id(map: &HashMap<String, OwnedValue>) -> Option<String> {
@@ -402,6 +455,7 @@ mod windows_smtc {
     pub struct WindowsSmtcBackend {
         _com: ComGuard,
         manager: GlobalSystemMediaTransportControlsSessionManager,
+        selected_session: Option<GlobalSystemMediaTransportControlsSession>,
         last_thumb_key: String,
         cached_art_url: String,
         cached_art_bytes: Option<Arc<Vec<u8>>>,
@@ -433,6 +487,7 @@ mod windows_smtc {
             Some(Self {
                 _com: com,
                 manager,
+                selected_session: None,
                 last_thumb_key: String::new(),
                 cached_art_url: String::new(),
                 cached_art_bytes: None,
@@ -492,6 +547,7 @@ mod windows_smtc {
                 }
             }
 
+            self.selected_session = Some(session);
             Some(MprisTrackInfo {
                 bus_name,
                 player_name,
@@ -511,7 +567,8 @@ mod windows_smtc {
         }
 
         pub fn send_command(&self, bus_name: &str, cmd: MprisCommand) {
-            let Some(session) = self.find_session_by_id(bus_name) else {
+            // Multiple tabs can share an app ID. Control the exact session just polled.
+            let Some(session) = self.selected_session.as_ref() else {
                 return;
             };
             match cmd {
@@ -564,49 +621,29 @@ mod windows_smtc {
         }
 
         fn select_best_session(&self) -> Option<GlobalSystemMediaTransportControlsSession> {
-            let mut fallback: Option<GlobalSystemMediaTransportControlsSession> = None;
-            if let Ok(sessions) = self.manager.GetSessions() {
-                if let Ok(size) = sessions.Size() {
-                    for i in 0..size {
-                        if let Ok(s) = sessions.GetAt(i) {
-                            let playing = s
-                                .GetPlaybackInfo()
-                                .and_then(|pi| pi.PlaybackStatus())
-                                .map(|st| {
-                                    st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
-                                })
-                                .unwrap_or(false);
-                            if playing {
-                                return Some(s);
-                            }
-                            if fallback.is_none() {
-                                fallback = Some(s);
-                            }
-                        }
-                    }
-                }
-            }
-            self.manager.GetCurrentSession().ok().or(fallback)
-        }
+            use GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
 
-        fn find_session_by_id(
-            &self,
-            bus_name: &str,
-        ) -> Option<GlobalSystemMediaTransportControlsSession> {
-            if let Ok(sessions) = self.manager.GetSessions() {
-                if let Ok(size) = sessions.Size() {
-                    for i in 0..size {
-                        if let Ok(s) = sessions.GetAt(i) {
-                            if let Ok(id) = s.SourceAppUserModelId() {
-                                if id.to_string_lossy() == bus_name {
-                                    return Some(s);
-                                }
-                            }
-                        }
-                    }
+            let current = self.manager.GetCurrentSession().ok();
+            let Ok(sessions) = self.manager.GetSessions() else {
+                return current;
+            };
+            let mut fallback = None;
+            for i in 0..sessions.Size().unwrap_or(0) {
+                let Ok(session) = sessions.GetAt(i) else { continue };
+                let status = session.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).ok();
+                if status == Some(Status::Playing) {
+                    return Some(session);
+                }
+                let rank = (
+                    status == Some(Status::Paused),
+                    self.selected_session.as_ref() == Some(&session),
+                    current.as_ref() == Some(&session),
+                );
+                if fallback.as_ref().is_none_or(|(best, _)| rank > *best) {
+                    fallback = Some((rank, session));
                 }
             }
-            self.manager.GetCurrentSession().ok()
+            fallback.map(|(_, session)| session).or(current)
         }
     }
 

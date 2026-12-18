@@ -44,6 +44,73 @@ impl WaveThumbnail {
         }
         Self { bins }
     }
+
+    /// Returns a quiet middle window and the start of a gradual ending, in seconds.
+    pub fn cover_cues(&self, duration_sec: f64) -> (Option<(f64, f64)>, Option<f64>) {
+        if !duration_sec.is_finite() || duration_sec <= 0.0 || self.bins.len() < 4 {
+            return (None, None);
+        }
+        let bin_sec = duration_sec / self.bins.len() as f64;
+        let mut levels: Vec<_> = self.bins.iter().map(|&(rms, _)| rms).collect();
+        levels.sort_unstable_by(f32::total_cmp);
+        // An upper quartile sets a relative level without depending on isolated peaks.
+        let reference = levels[levels.len() * 3 / 4];
+        if !reference.is_finite() || reference < 0.02 {
+            return (None, None);
+        }
+
+        let edge = (duration_sec * 0.15).max(10.0);
+        let quiet = (reference * 0.04).max(0.003)..=reference * 0.45;
+        let mut middle = None;
+        let mut longest = 8.0;
+        let mut run_start = None;
+        for i in 0..=self.bins.len() {
+            if self
+                .bins
+                .get(i)
+                .is_some_and(|&(rms, _)| quiet.contains(&rms))
+            {
+                run_start.get_or_insert(i);
+            } else if let Some(start) = run_start.take() {
+                let start = start as f64 * bin_sec;
+                let end = i as f64 * bin_sec;
+                let window = (start + 1.0, end - 1.5);
+                let length = window.1 - window.0;
+                if start >= edge && end <= duration_sec - edge && length >= longest {
+                    middle = Some(window);
+                    longest = length;
+                }
+            }
+        }
+
+        let tail_start = self.bins.len().saturating_sub((10.0 / bin_sec) as usize);
+        let tail = &self.bins[tail_start..];
+        // Keep one silent bin at the end of the fade, ignoring further padding.
+        let end = tail
+            .iter()
+            .rposition(|&(rms, _)| rms > (reference * 0.015).max(0.001))
+            .filter(|&i| tail[i].0 <= reference * 0.28)
+            .map_or(0, |i| (i + 2).min(tail.len()));
+        let outro = (0..end).find_map(|start| {
+            let fade = &tail[start..end];
+            if fade.len() < 4 || fade.len() as f64 * bin_sec < 4.0 {
+                return None;
+            }
+            // Sustained decline across four bands distinguishes a fade from a cut.
+            let level = |band| {
+                let bins = &fade[fade.len() * band / 4..fade.len() * (band + 1) / 4];
+                bins.iter().map(|&(rms, _)| rms).sum::<f32>() / bins.len() as f32
+            };
+            let [a, b, c, d] = [level(0), level(1), level(2), level(3)];
+            (a >= reference * 0.45
+                && b < a * 0.85
+                && c < b * 0.85
+                && d < c * 0.85
+                && d <= reference * 0.28)
+                .then_some((tail_start + start) as f64 * bin_sec)
+        });
+        (middle, outro)
+    }
 }
 
 /// Lightweight playlist metadata entry (zero PCM memory until selected).
@@ -342,4 +409,55 @@ pub fn load_audio_file(path: &Path) -> Result<DecodedTrack, String> {
         samples,
         thumbnail,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WaveThumbnail;
+
+    fn thumbnail(rms: f32) -> WaveThumbnail {
+        WaveThumbnail {
+            bins: vec![(rms, rms); 256],
+        }
+    }
+
+    #[test]
+    fn finds_a_padded_middle_window_and_a_fading_outro() {
+        let mut wave = thumbnail(0.2);
+        wave.bins[96..120].fill((0.05, 0.08));
+        for (i, bin) in wave.bins[240..].iter_mut().enumerate() {
+            let rms = (15 - i) as f32 * 0.01;
+            *bin = (rms, rms);
+        }
+
+        let (middle, outro) = wave.cover_cues(128.0);
+        assert_eq!(middle, Some((49.0, 58.5)));
+        assert!((118.0..=120.5).contains(&outro.unwrap()));
+    }
+
+    #[test]
+    fn rejects_edges_short_pauses_silence_and_flat_tracks() {
+        for rms in [0.0, 0.008, 0.2] {
+            assert_eq!(thumbnail(rms).cover_cues(128.0), (None, None));
+        }
+
+        let mut wave = thumbnail(0.2);
+        wave.bins[..30].fill((0.05, 0.08));
+        wave.bins[90..122].fill((0.0, 0.0));
+        wave.bins[140..150].fill((0.05, 0.08));
+        wave.bins[226..].fill((0.05, 0.08));
+        assert_eq!(wave.cover_cues(128.0), (None, None));
+    }
+
+    #[test]
+    fn rejects_a_hard_cut_even_with_a_short_silent_tail() {
+        let mut wave = thumbnail(0.2);
+        wave.bins[249] = (0.09, 0.2);
+        wave.bins[250..].fill((0.0, 0.0));
+        assert_eq!(wave.cover_cues(128.0).1, None);
+
+        wave.bins[244..246].fill((0.14, 0.2));
+        wave.bins[246..249].fill((0.10, 0.2));
+        assert_eq!(wave.cover_cues(128.0).1, None);
+    }
 }

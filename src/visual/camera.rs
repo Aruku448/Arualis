@@ -1,4 +1,8 @@
+mod cutting;
+mod transition;
+
 use glam::{Mat4, Vec3};
+use transition::Transition;
 
 use crate::streaming::color_extract::CoverVisualMood;
 
@@ -337,11 +341,14 @@ pub struct CameraDirector {
     shot_flip: f32,
     shots_since_long_take: u32,
     pending_cut: bool,
+    last_base_pose: Option<CameraPose>,
+    transition: Option<Transition>,
 
     // Lyric phrase awareness
     last_lyric_idx: Option<usize>,
     lyric_lines_in_shot: u32,
-    time_since_lyric_change: f32,
+    sync_hold: f32,
+    accent_left: f32,
     pub lyric_sync_active: bool,
 
     // Integrated motion clock & silence pause state
@@ -384,9 +391,12 @@ impl CameraDirector {
             shot_flip: 1.0,
             shots_since_long_take: 1,
             pending_cut: false,
+            last_base_pose: None,
+            transition: None,
             last_lyric_idx: None,
             lyric_lines_in_shot: 0,
-            time_since_lyric_change: 99.0,
+            sync_hold: 0.0,
+            accent_left: 0.0,
             lyric_sync_active: false,
             motion_time: 0.0,
             silence_sec: 0.0,
@@ -422,12 +432,17 @@ impl CameraDirector {
         self.cover_mood = mood;
     }
 
-    /// Reset lyric & emotion state cleanly on track change (opens with establishing shot).
-    pub fn on_track_changed(&mut self) {
+    /// A seek or new lyric alignment is not a musical event.
+    pub fn resync_lyrics(&mut self) {
         self.last_lyric_idx = None;
         self.lyric_lines_in_shot = 0;
-        self.time_since_lyric_change = 99.0;
+        self.sync_hold = 0.4;
+        self.accent_left = 0.0;
         self.lyric_sync_active = false;
+    }
+
+    pub fn on_track_changed(&mut self) {
+        self.resync_lyrics();
         self.emotion = SongEmotion::Calm;
         self.emotion_hold_sec = 0.0;
         self.short_energy = 0.15;
@@ -673,27 +688,23 @@ impl CameraDirector {
         self.motion_time += eff_dt;
         let t = self.motion_time;
 
-        // 2. Track synced lyric line breaks (歌词断句)
+        // The timeline resolves actual vocal spans. Only sequential lines
+        // count as edits, even if a stream replaces its lyrics mid-song.
+        self.sync_hold = (self.sync_hold - dt).max(0.0);
+        let in_active_lyrics = lyric_phrase.is_some();
+        self.lyric_sync_active = in_active_lyrics;
         let mut lyric_changed = false;
-        let mut lyric_gap = 0.0_f32;
+        let mut lyric_gap = 0.0;
         if let Some((idx, gap)) = lyric_phrase {
-            self.lyric_sync_active = true;
-            if self.last_lyric_idx != Some(idx) {
-                if self.last_lyric_idx.is_some() {
-                    lyric_changed = true;
-                    lyric_gap = gap;
-                    self.lyric_lines_in_shot = self.lyric_lines_in_shot.saturating_add(1);
-                }
-                self.last_lyric_idx = Some(idx);
-                self.time_since_lyric_change = 0.0;
-            } else {
-                self.time_since_lyric_change += eff_dt;
+            if self.last_lyric_idx.is_some_and(|last| last + 1 == idx) {
+                lyric_changed = true;
+                lyric_gap = gap;
+                self.lyric_lines_in_shot = self.lyric_lines_in_shot.saturating_add(1);
+            } else if self.last_lyric_idx != Some(idx) {
+                self.lyric_lines_in_shot = 0;
             }
-        } else {
-            self.lyric_sync_active = false;
-            self.time_since_lyric_change += eff_dt;
+            self.last_lyric_idx = Some(idx);
         }
-        let in_active_lyrics = self.lyric_sync_active && self.time_since_lyric_change < 6.5;
 
         // 3. 3-Timescale Song Emotion State Machine
         let mut emotion_shifted_to_climax = false;
@@ -741,6 +752,8 @@ impl CameraDirector {
 
         if pace == CameraSequencePace::Ac8Default {
             self.pending_cut = false;
+            self.transition = None;
+            self.last_base_pose = None;
             let sway_x = (t * 0.14).sin() * 1.8 + self.protagonist_x * 0.14;
             let sway_y = (t * 0.22).cos() * 0.20 + bass_energy * 0.18;
             let pos = Vec3::new(
@@ -771,11 +784,23 @@ impl CameraDirector {
 
         self.shot_elapsed += eff_dt;
 
-        let mut hard_cut = self.pending_cut;
-        self.pending_cut = false;
+        let hard_cut = std::mem::take(&mut self.pending_cut);
+        let mut auto_cut = None;
+        // The lyric clock and audio callback rarely land on the same frame.
+        self.accent_left = (self.accent_left - dt).max(0.0);
+        if beat_triggered && beat_strength >= 0.55 {
+            self.accent_left = 0.12;
+        }
 
         // Suppress automatic shot cuts while user is manually orbiting/zooming!
-        if !hard_cut && !user_interacting && !self.is_paused_by_silence && self.motion_scale > 0.25 {
+        if !hard_cut
+            && !user_interacting
+            && !self.is_paused_by_silence
+            && self.motion_scale > 0.25
+            && self.sync_hold == 0.0
+            && self.transition.is_none()
+            && self.can_leave_take()
+        {
             let is_long_take = self.current_shot.framing() == ShotFraming::LongTake;
             let p_scale = Self::pace_scale(pace);
             let min_hold = if is_long_take {
@@ -826,8 +851,8 @@ impl CameraDirector {
             {
                 let next = self.choose_next_shot(self.emotion, climax_cut, track_progress);
                 self.begin_shot(next, pace);
-                // In contemplative Long-shot pace, glide smoothly between shots instead of snapping!
-                hard_cut = pace != CameraSequencePace::Long;
+                let energetic = matches!(self.emotion, SongEmotion::BuildUp | SongEmotion::Climax);
+                auto_cut = Some(climax_cut || (energetic && self.accent_left > 0.0));
             }
         }
 
@@ -1025,19 +1050,28 @@ impl CameraDirector {
         let roll_rad = (base_roll_deg * roll_scale).to_radians();
         let focal_dist = pos.distance(hero_stage).clamp(12.0, 95.0);
 
-        apply_user_orbit_offset(
-            CameraPose {
-                pos,
-                target,
-                fov_deg,
-                roll_rad,
-                focal_dist,
-                hard_cut,
-            },
-            user_yaw_offset,
-            user_pitch_offset,
-            user_zoom_mul,
-        )
+        let mut pose = CameraPose {
+            pos,
+            target,
+            fov_deg,
+            roll_rad,
+            focal_dist,
+            hard_cut,
+        };
+        if hard_cut {
+            self.transition = None;
+        } else if let (Some(accent), Some(from)) = (auto_cut, self.last_base_pose) {
+            self.transition = Transition::plan(from, pose, pace, accent);
+            pose.hard_cut = self.transition.is_none();
+        }
+        if let Some(blend) = &mut self.transition {
+            pose = blend.sample(eff_dt, pose);
+            if blend.finished() {
+                self.transition = None;
+            }
+        }
+        self.last_base_pose = Some(pose);
+        apply_user_orbit_offset(pose, user_yaw_offset, user_pitch_offset, user_zoom_mul)
     }
 
     /// Apply pose to the smoothed live camera state (instant 1-frame snap on Hard Cut!).

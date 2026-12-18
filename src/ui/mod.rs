@@ -1,5 +1,6 @@
 mod inspector;
 pub mod lyrics;
+mod stage;
 
 use std::path::PathBuf;
 #[cfg(not(any(target_os = "windows", target_os = "android")))]
@@ -42,6 +43,7 @@ pub struct HudState {
     pub settings_page: SettingsPage,
     pub show_lyrics: bool,
     pub zen_mode: bool,
+    pub fullscreen: bool,
     pub inspected_band: usize,
     pub status_toast: Option<String>,
     toast_shown_at: Option<Instant>,
@@ -51,9 +53,7 @@ pub struct HudState {
     cover_transition: f32,
     pub loaded_cover_version: u64,
     loaded_cover_hash: u64,
-    /// Subtle text-only transition when switching tracks (especially within the same album!)
-    last_title_text: String,
-    title_transition: f32,
+    stage: stage::Stage,
     /// Pending UI scale while dragging slider (shows live preview, commits on pointer release!)
     pub pending_ui_scale: Option<f32>,
     /// Live drag-scrub fraction on the progress bar (shows preview time while dragging, commits on release!)
@@ -65,28 +65,12 @@ pub struct HudState {
     hud_alpha: f32,
     /// Two-phase droplet morph progress (`0.0` = dissolved into border, `1.0` = full drawer)
     drawer_alpha: f32,
-    /// Unified upper-sky stage mix: `0.0` = Lyrics Stage, `1.0` = Album Showcase Stage
-    stage_mix: f32,
-    stage_mix_vel: f32,
     /// Smooth gliding segmented-tab pill position (`0.0` = Queue, `1.0` = Studio)
     tab_slide: f32,
     /// Snappy settings sub-page transition (`0.0..1.0`) & slide direction (`+1` forward, `-1` back)
     pub page_anim: f32,
     pub page_dir: f32,
     last_settings_page: SettingsPage,
-    /// Album color-infusion radial wavefront state (`0.0..1.0`)
-    ripple_prog: f32,
-    ripple_origin: [f32; 2],
-    ripple_scale: f32,
-    /// Adaptive track loudness EMA + outro calm accumulator + long-interlude chord-drift tracker
-    track_avg_rms: f32,
-    outro_calm_secs: f32,
-    last_interlude_key: u64,
-    /// Per-episode active-playback showcase cap so the 3D photon sea ALWAYS remains the star!
-    showcase_episode_key: u64,
-    showcase_episode_secs: f32,
-    was_want_showcase: bool,
-    was_in_long_interlude: bool,
     last_pointer_pos: Option<Pos2>,
     pub last_interaction: Instant,
     /// Current detected audio output device key (for per-device latency profiles).
@@ -137,6 +121,7 @@ impl Default for HudState {
             settings_page: SettingsPage::Root,
             show_lyrics: true,
             zen_mode: false,
+            fullscreen: false,
             inspected_band: 57, // A4 = 440 Hz
             status_toast: None,
             toast_shown_at: None,
@@ -146,30 +131,17 @@ impl Default for HudState {
             cover_transition: 1.0,
             loaded_cover_version: 0,
             loaded_cover_hash: 0,
-            last_title_text: String::new(),
-            title_transition: 1.0,
+            stage: stage::Stage::default(),
             pending_ui_scale: None,
             scrub_frac: None,
             lyrics_renderer: lyrics::AmllLyricsRenderer::default(),
             glass_specs: HudGlassSpecs::default(),
             hud_alpha: 1.0,
             drawer_alpha: 0.0,
-            stage_mix: 0.0,
-            stage_mix_vel: 0.0,
             tab_slide: 1.0,
             page_anim: 1.0,
             page_dir: 1.0,
             last_settings_page: SettingsPage::Root,
-            ripple_prog: 1.0,
-            ripple_origin: [0.32, 0.28],
-            ripple_scale: 0.0,
-            track_avg_rms: 0.08,
-            outro_calm_secs: 0.0,
-            last_interlude_key: 0,
-            showcase_episode_key: 0,
-            showcase_episode_secs: 0.0,
-            was_want_showcase: false,
-            was_in_long_interlude: false,
             last_pointer_pos: None,
             last_interaction: Instant::now(),
             active_audio_device: "default".to_string(),
@@ -562,9 +534,7 @@ pub fn draw_hud(
     // Trigger radial color-infusion ripple from the right settings drawer whenever user switches palette
     if let Some(prev_pal) = hud.last_palette_seen {
         if prev_pal != scene.config.palette {
-            hud.ripple_prog = 0.0;
-            hud.ripple_origin = [0.82, 0.45];
-            hud.ripple_scale = 0.85;
+            hud.stage.palette_changed();
             scene.trigger_param_pluck(0.32);
         }
     }
@@ -789,195 +759,37 @@ pub fn draw_hud(
         inspected_band_u,
     );
 
-    // Musical BPM & Energy-Aware Upper-Sky Stage Choreography (`stage_mix`: 0.0 = Lyrics, 1.0 = Album Showcase):
-    // 1) Instrumental / No-lyrics tracks: opening title card for 16 beats (6.5s..10.5s), then pure 3D wave
-    // 2) Songs with lyrics:
-    //    - Intro: only if first lyric >= max(8 beats, 4.5s), yielding 1.6s before singing starts
-    //    - Long Interlude: if gap between lines >= max(16 beats, 14s), reveal showcase mid-bridge + gently drift cover color chord!
-    //    - Outro: never interrupt an energetic instrumental outro; wait until music actually calms down or final 2s!
-    //    - Paused: always showcase gracefully
     let audio_delay_sec = scene.config.audio_sync_delay_ms.clamp(0.0, 500.0) as f64 / 1000.0;
     let adj_pos = (cur_sec - audio_delay_sec + scene.config.lyric_offset_sec as f64).max(0.0);
-    let bpm = metrics.estimated_bpm.clamp(55.0, 200.0) as f64;
-    let beat_sec = 60.0 / bpm;
-
-    // Track-info text-only micro-transition (runs cleanly even on same-album track switches!)
-    if title_txt != hud.last_title_text {
-        hud.last_title_text = title_txt.clone();
-        hud.title_transition = 0.0;
-        hud.track_avg_rms = 0.08;
-        hud.outro_calm_secs = 0.0;
-    }
-    if hud.title_transition < 1.0 {
-        hud.title_transition = (hud.title_transition + dt_clamped / 0.28).min(1.0);
-    }
-    let title_t = ease_out_cubic(hud.title_transition);
-
-    // Adaptive loudness baseline for this track (so quiet classical/acoustic tracks are NEVER misclassified as silent!)
-    if active_playing && metrics.rms > 0.008 {
-        let rms_k = 1.0 - (-dt_clamped * 0.45).exp();
-        hud.track_avg_rms += (metrics.rms - hud.track_avg_rms) * rms_k;
-    }
-    let calm_thresh = (hud.track_avg_rms * 0.28).clamp(0.007, 0.032);
-    if metrics.rms < calm_thresh {
-        hud.outro_calm_secs = (hud.outro_calm_secs + dt_clamped).min(12.0);
-    } else {
-        hud.outro_calm_secs = (hud.outro_calm_secs - dt_clamped * 3.5).max(0.0);
-    }
-
-    let is_finished = total_sec > 5.0 && cur_sec >= total_sec - 2.0;
-    let has_lyrics_lines = !stream_snap.lyrics.lines.is_empty();
-    let has_lyrics_stage = hud.show_lyrics && has_lyrics_lines;
-
-    let mut is_long_interlude = false;
-    let mut interlude_key: u64 = 0;
-    // Maximum showcase hold while actively playing (~16 beats, 7.0s..11.0s) so the 3D photon sea
-    // always remains the undisputed star! (Paused / finished tracks stay open indefinitely.)
-    let max_showcase_secs = (beat_sec * 16.0).clamp(7.0, 11.0) as f32;
-
-    let (raw_want_showcase, episode_key) = if !has_track {
-        (false, 0u64)
-    } else if !active_playing || is_finished {
-        // Paused or finished: unlimited gallery showcase (key 0 = uncapped)
-        (true, 0u64)
-    } else if !has_lyrics_lines {
-        // Pure instrumental / niche no-lyrics track: opening showcase + quiet ending (capped!)
-        let near_end_calm =
-            total_sec > 20.0 && cur_sec >= total_sec - 5.0 && hud.outro_calm_secs > 1.2;
-        if cur_sec < max_showcase_secs as f64 {
-            (true, (stream_snap.track_version << 8) | 1)
-        } else if near_end_calm {
-            (true, (stream_snap.track_version << 8) | 2)
-        } else {
-            (false, 0)
-        }
-    } else {
-        let lines = &stream_snap.lyrics.lines;
-        let first_t = lines[0].time_sec;
-        // Musical 4-beat lyric preparation runway (clamped 2.8s..3.8s) so the cover exits cleanly
-        // and lyrics + 3-dot prelude finish their entrance animation before the vocalist enters!
-        let lyric_prep = (beat_sec * 4.0).clamp(2.8, 3.8);
-        let min_intro = (beat_sec * 8.0).max(lyric_prep + 2.8);
-        let is_intro = first_t >= min_intro && adj_pos < (first_t - lyric_prep);
-
-        // Check for an extended instrumental bridge (>= max(16 beats, 14s))
-        let min_bridge = (beat_sec * 16.0).max(14.0);
-        for (i, pair) in lines.windows(2).enumerate() {
-            let gap_start = pair[0].end_sec.max(pair[0].time_sec + 1.5);
-            let gap_end = pair[1].time_sec;
-            if gap_end - gap_start >= min_bridge
-                && adj_pos > gap_start + 2.6
-                && adj_pos < gap_end - lyric_prep
-            {
-                is_long_interlude = true;
-                interlude_key = (stream_snap.track_version << 16) ^ (i as u64 + 1);
-                break;
-            }
-        }
-
-        // Post-lyrics outro: only enter if the band has actually calmed down (>= 3 beats quiet)
-        let last_end = lines
-            .last()
-            .map(|l| l.end_sec.max(l.time_sec + 2.5))
-            .unwrap_or(0.0);
-        let outro_wait = (beat_sec * 6.0).clamp(3.0, 5.5);
-        let calm_need = (beat_sec * 3.0).clamp(1.2, 2.5) as f32;
-        let is_calm_outro = adj_pos > last_end + outro_wait && hud.outro_calm_secs >= calm_need;
-
-        if is_intro {
-            (true, (stream_snap.track_version << 8) | 1)
-        } else if is_long_interlude {
-            (true, (interlude_key << 8) | 3)
-        } else if is_calm_outro {
-            (true, (stream_snap.track_version << 8) | 2)
-        } else {
-            (false, 0)
-        }
+    let stage_frame = stage::Frame {
+        title: &title_txt,
+        track_version: stream_snap.track_version,
+        lines: stream_snap.lyrics.stage_lines(),
+        show_lyrics: hud.show_lyrics && !stream_snap.lyrics.lines.is_empty(),
+        local_cues: stream_snap.local_cues.map(|cues| {
+            if hud.cover_texture.is_some() { cues } else { Default::default() }
+        }),
+        has_track,
+        active_playing,
+        new_album_arrived,
+        cur_sec,
+        total_sec,
+        adj_pos,
+        bpm: metrics.estimated_bpm,
+        rms: metrics.rms,
     };
-
-    let want_showcase = if !raw_want_showcase {
-        false
-    } else if episode_key == 0 {
-        // Paused or song finished: stay visible without timeout
-        true
-    } else {
-        if episode_key != hud.showcase_episode_key {
-            hud.showcase_episode_key = episode_key;
-            hud.showcase_episode_secs = 0.0;
-        }
-        hud.showcase_episode_secs += dt_clamped;
-        hud.showcase_episode_secs < max_showcase_secs
-    };
-
-    // Trigger GPU album color-infusion radial wave on:
-    // 1) Genuinely new album cover arriving (full 1.0 wave from cover)
-    // 2) Post-long-interlude climax (vocals re-entering after a long bridge -> aggressive color surge + horizon wave!)
-    // 3) Sky Album Showcase emerging (intro / long interlude / pause / outro -> soft 0.72 wave radiating from cover!)
-    let showcase_just_emerged = want_showcase && !hud.was_want_showcase && hud.stage_mix < 0.25;
-    let long_interlude_just_ended =
-        hud.was_in_long_interlude && !is_long_interlude && active_playing && !is_finished;
-
-    if new_album_arrived && has_track {
-        hud.ripple_prog = 0.0;
-        hud.ripple_scale = 1.0;
-        hud.ripple_origin = if want_showcase { [0.34, 0.25] } else { [0.27, 0.90] };
-    } else if long_interlude_just_ended && has_track {
-        // Emotional post-bridge climax: richer, bolder cover color sampling + horizon wave!
-        scene.trigger_climax_color_surge();
-        hud.ripple_prog = 0.0;
-        hud.ripple_scale = 0.92;
-        hud.ripple_origin = [0.50, 0.46];
-    } else if is_long_interlude && interlude_key != hud.last_interlude_key {
-        hud.last_interlude_key = interlude_key;
-        scene.nudge_cover_chord();
-        hud.ripple_prog = 0.0;
-        hud.ripple_scale = 0.72;
-        hud.ripple_origin = [0.34, 0.25];
-    } else if showcase_just_emerged && has_track {
-        hud.ripple_prog = 0.0;
-        hud.ripple_scale = 0.72;
-        hud.ripple_origin = [0.34, 0.25];
+    let stage::Presentation {
+        cover_alpha: sa,
+        lyrics_alpha: lyrics_vis,
+        title_progress: title_t,
+        color_ripple,
+        cue,
+    } = hud.stage.update(stage_frame, dt_clamped);
+    match cue {
+        stage::Cue::NudgeChord => scene.nudge_cover_chord(),
+        stage::Cue::Climax => scene.trigger_climax_color_surge(),
+        stage::Cue::None => {}
     }
-    hud.was_want_showcase = want_showcase;
-    hud.was_in_long_interlude = is_long_interlude;
-    if hud.ripple_prog < 1.0 {
-        hud.ripple_prog = (hud.ripple_prog + dt_clamped / 1.45).min(1.0);
-    }
-    let rip_eased = {
-        let u = 1.0 - hud.ripple_prog.clamp(0.0, 1.0);
-        1.0 - u * u * u * u
-    };
-    let rip_strength = if hud.ripple_prog < 1.0 {
-        hud.ripple_scale * (1.0 - smoothstep_unit((hud.ripple_prog - 0.72) / 0.28))
-    } else {
-        0.0
-    };
-
-    // Critically-damped spring for silky, interruptible upper-sky stage handoff
-    let mix_target = if want_showcase { 1.0_f32 } else { 0.0_f32 };
-    let omega = if want_showcase { 6.2_f32 } else { 8.4_f32 };
-    let f = 1.0 + 2.0 * dt_clamped * omega;
-    let oo = omega * omega;
-    let hoo = dt_clamped * oo;
-    let hhoo = dt_clamped * hoo;
-    let det_inv = 1.0 / (f + hhoo);
-    let next_x = (f * hud.stage_mix + dt_clamped * hud.stage_mix_vel + hhoo * mix_target) * det_inv;
-    let next_v = (hud.stage_mix_vel + hoo * (mix_target - hud.stage_mix)) * det_inv;
-    hud.stage_mix = next_x.clamp(0.0, 1.0);
-    hud.stage_mix_vel = next_v;
-    if (hud.stage_mix - mix_target).abs() < 0.003 && hud.stage_mix_vel.abs() < 0.01 {
-        hud.stage_mix = mix_target;
-        hud.stage_mix_vel = 0.0;
-    }
-
-    // Choreographed non-overlapping handoff curves:
-    // Showcase exits cleanly (stage_mix: 1.0 -> 0.34), leaving a breath before Lyrics float in (0.62 -> 0.0)
-    let sa = smoothstep_unit((hud.stage_mix - 0.34) / 0.66);
-    let lyrics_vis = if has_lyrics_stage {
-        smoothstep_unit((0.62 - hud.stage_mix) / 0.62)
-    } else {
-        0.0
-    };
 
     // AMLL-style Spring-Physics Floating Lyrics (unified with Album Showcase handoff!)
     if lyrics_vis > 0.01 {
@@ -1262,9 +1074,34 @@ pub fn draw_hud(
 
     hud.glass_specs = HudGlassSpecs {
         showcase_boost: sa,
-        color_ripple: [hud.ripple_origin[0], hud.ripple_origin[1], rip_eased, rip_strength],
+        color_ripple,
         ..Default::default()
     };
+    // Keep pointer wake independent of the dock, including in zen mode.
+    let (ptr_pos, ptr_active) = ctx.input(|i| {
+        let p = i.pointer.hover_pos().or_else(|| i.pointer.interact_pos());
+        let act = i.pointer.any_down()
+            || i.pointer.any_pressed()
+            || i.pointer.any_released()
+            || i.raw_scroll_delta.length_sq() > 0.1
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        (p, act)
+    });
+    let moved = match (ptr_pos, hud.last_pointer_pos) {
+        (Some(a), Some(b)) => a.distance_sq(b) > if hud.fullscreen { 16.0 } else { 2.0 },
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if moved || ptr_active {
+        hud.last_pointer_pos = ptr_pos;
+        hud.last_interaction = Instant::now();
+    }
+    let fullscreen_idle = hud.fullscreen
+        && (hud.zen_mode || !hud.drawer_open)
+        && hud.last_interaction.elapsed().as_secs_f32() >= 2.0;
+    if fullscreen_idle {
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+    }
     if hud.zen_mode {
         return;
     }
@@ -1284,26 +1121,6 @@ pub fn draw_hud(
         }
     }
 
-    // Cinema Idle Auto-Fade: wake smoothly on pointer movement/click/scroll or open drawer;
-    // gently dissolve into the 3D stage after 3.2s of stillness!
-    let (ptr_pos, ptr_active) = ctx.input(|i| {
-        let p = i.pointer.hover_pos().or_else(|| i.pointer.interact_pos());
-        let act = i.pointer.any_down()
-            || i.pointer.any_pressed()
-            || i.pointer.any_released()
-            || i.raw_scroll_delta.length_sq() > 0.1
-            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
-        (p, act)
-    });
-    let moved = match (ptr_pos, hud.last_pointer_pos) {
-        (Some(a), Some(b)) => a.distance_sq(b) > 2.0,
-        (Some(_), None) => true,
-        _ => false,
-    };
-    if moved || ptr_active {
-        hud.last_pointer_pos = ptr_pos;
-        hud.last_interaction = Instant::now();
-    }
     // Compute floating dock target rect & border droplet anchor from Desktop DockPosition or Mobile Compact layout
     let dock_h = if is_compact {
         136.0_f32
@@ -1378,6 +1195,9 @@ pub fn draw_hud(
     };
     let keep_awake = if (is_compact || is_short_landscape) && hud.drawer_open {
         false
+    } else if hud.fullscreen {
+        // A paused song or a parked pointer should not pin controls over the cover.
+        !fullscreen_idle
     } else {
         hud.drawer_open
             || !active_playing
@@ -1686,7 +1506,7 @@ pub fn draw_hud(
                                             if is_streaming {
                                                 streaming.send_command(MprisCommand::Previous);
                                             } else {
-                                                switch_track(audio, -1);
+                                                audio.switch_track(-1);
                                             }
                                         }
                                         if vec_transport_btn(
@@ -1708,7 +1528,7 @@ pub fn draw_hud(
                                             if is_streaming {
                                                 streaming.send_command(MprisCommand::Next);
                                             } else {
-                                                switch_track(audio, 1);
+                                                audio.switch_track(1);
                                             }
                                         }
                                     });
@@ -1811,7 +1631,7 @@ pub fn draw_hud(
                                         if is_streaming {
                                             streaming.send_command(MprisCommand::Previous);
                                         } else {
-                                            switch_track(audio, -1);
+                                            audio.switch_track(-1);
                                         }
                                     }
                                     if vec_transport_btn(
@@ -1842,7 +1662,7 @@ pub fn draw_hud(
                                         if is_streaming {
                                             streaming.send_command(MprisCommand::Next);
                                         } else {
-                                            switch_track(audio, 1);
+                                            audio.switch_track(1);
                                         }
                                     }
                                 });
@@ -2334,18 +2154,6 @@ pub(crate) fn safe_area_insets(ctx: &egui::Context) -> (f32, f32, f32, f32) {
     }
 }
 
-pub fn switch_track(audio: &AudioEngine, delta: i32) {
-    let next = {
-        let ctrl = audio.lock_control();
-        if ctrl.playlist.is_empty() {
-            return;
-        }
-        let len = ctrl.playlist.len() as i32;
-        (ctrl.current_track as i32 + delta).rem_euclid(len) as usize
-    };
-    audio.select_track(next);
-}
-
 fn smoothstep_unit(x: f32) -> f32 {
     let t = x.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -2510,10 +2318,7 @@ fn draw_progress_rail(
                     }
                 } else if total_samples > 0 {
                     let target = (frac * total_samples as f32) as usize;
-                    let mut ctrl = audio.lock_control();
-                    ctrl.pending_seek = Some(target);
-                    ctrl.playhead_sample = target;
-                    ctrl.playhead_updated_at = Instant::now();
+                    audio.seek_to_sample(target);
                 }
             }
         }

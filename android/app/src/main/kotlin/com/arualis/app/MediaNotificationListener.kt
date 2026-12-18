@@ -31,6 +31,7 @@ class MediaNotificationListener : NotificationListenerService() {
 
         fun sendCommand(context: Context, packageName: String, action: String, positionMs: Long) {
             val ctrl = activeController
+            if (action != "raise" && packageName.isNotEmpty() && ctrl?.packageName != packageName) return
             when (action) {
                 "play_pause" -> {
                     val state = ctrl?.playbackState?.state
@@ -100,6 +101,7 @@ class MediaNotificationListener : NotificationListenerService() {
         super.onListenerDisconnected()
         NativeBridge.nativeOnNotificationListenerState(false)
         clearTrackedControllers()
+        activeController = null
         try {
             sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
         } catch (_: Exception) {
@@ -125,7 +127,6 @@ class MediaNotificationListener : NotificationListenerService() {
             }
         }
         trackedControllers.clear()
-        activeController = null
     }
 
     private fun bindControllers(controllers: List<MediaController>) {
@@ -142,11 +143,15 @@ class MediaNotificationListener : NotificationListenerService() {
     }
 
     private fun pushBestController() {
+        // The list can be reordered and controllers recreated on pause.
         val chosen = trackedControllers.firstOrNull {
             it.playbackState?.state == PlaybackState.STATE_PLAYING
         } ?: trackedControllers.firstOrNull {
-            it.metadata != null
-        }
+            it.sessionToken == activeController?.sessionToken &&
+                it.playbackState?.state == PlaybackState.STATE_PAUSED
+        } ?: trackedControllers.firstOrNull {
+            it.playbackState?.state == PlaybackState.STATE_PAUSED && it.metadata != null
+        } ?: trackedControllers.firstOrNull { it.metadata != null }
 
         activeController = chosen
         if (chosen == null) {

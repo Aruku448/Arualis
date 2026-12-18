@@ -26,7 +26,7 @@ use config::AppConfig;
 use dsp::MetricsDelayLine;
 use render::Renderer;
 use streaming::{MprisCommand, StreamingHub};
-use ui::{draw_hud, install_system_fonts, switch_track, DrawerTab, HudState};
+use ui::{draw_hud, install_system_fonts, DrawerTab, HudState};
 use visual::{ColorPalette, VisualizerScene};
 
 struct App {
@@ -45,6 +45,8 @@ struct App {
     applied_atmo_version: u64,
     applied_track_version: u64,
     last_local_track_ptr: usize,
+    camera_lyrics: std::sync::Weak<streaming::SyncedLyrics>,
+    last_lyric_pos: Option<f64>,
     last_was_loopback: bool,
     last_saved_config: AppConfig,
     last_save_check: Instant,
@@ -142,6 +144,8 @@ impl App {
             applied_atmo_version: 0,
             applied_track_version: 0,
             last_local_track_ptr: 0,
+            camera_lyrics: std::sync::Weak::new(),
+            last_lyric_pos: None,
             last_was_loopback,
             last_saved_config: initial_saved,
             last_save_check: Instant::now(),
@@ -283,6 +287,24 @@ impl ApplicationHandler for App {
         }
 
         let egui_resp = egui_state.on_window_event(window, &event);
+        // Window shortcuts also work while a settings widget has keyboard focus.
+        #[cfg(not(target_os = "android"))]
+        if let WindowEvent::KeyboardInput { event: key, is_synthetic: false, .. } = &event {
+            if key.state == ElementState::Pressed && !key.repeat {
+                let fullscreen = match key.physical_key {
+                    PhysicalKey::Code(KeyCode::F11) => Some(window.fullscreen().is_none()),
+                    PhysicalKey::Code(KeyCode::Escape) if window.fullscreen().is_some() => Some(false),
+                    _ => None,
+                };
+                if let Some(enter) = fullscreen {
+                    window.set_fullscreen(enter.then(|| {
+                        winit::window::Fullscreen::Borderless(window.current_monitor())
+                    }));
+                    window.request_redraw();
+                    return;
+                }
+            }
+        }
         if egui_resp.consumed {
             return;
         }
@@ -336,7 +358,7 @@ impl ApplicationHandler for App {
                             if self.streaming.loopback_active {
                                 self.streaming.send_command(MprisCommand::Previous);
                             } else {
-                                switch_track(&self.audio, -1);
+                                self.audio.switch_track(-1);
                             }
                         }
                         KeyCode::KeyD => {
@@ -344,7 +366,7 @@ impl ApplicationHandler for App {
                             if self.streaming.loopback_active {
                                 self.streaming.send_command(MprisCommand::Next);
                             } else {
-                                switch_track(&self.audio, 1);
+                                self.audio.switch_track(1);
                             }
                         }
                         KeyCode::KeyC => {
@@ -479,8 +501,8 @@ impl ApplicationHandler for App {
                                 let mut ctrl = self.audio.lock_control();
                                 ctrl.playing = !ctrl.playing;
                             }
-                            "next" => ui::switch_track(&self.audio, 1),
-                            "prev" => ui::switch_track(&self.audio, -1),
+                            "next" => self.audio.switch_track(1),
+                            "prev" => self.audio.switch_track(-1),
                             _ => {}
                         }
                     }
@@ -602,11 +624,25 @@ impl ApplicationHandler for App {
                     (None, None)
                 };
                 let delay_sec = delay_ms as f64 / 1000.0;
-                let lyric_phrase = active_pos_opt.and_then(|pos| {
-                    active_snap.lyrics.active_phrase_at(
-                        (pos - delay_sec + self.scene.config.lyric_offset_sec as f64).max(0.0),
-                    )
+                let waiting_for_clock = self.streaming.loopback_active
+                    && active_snap.track.as_ref()
+                        .is_some_and(|t| t.is_playing && t.playback_rate <= 0.0);
+                let lyric_pos = active_pos_opt.filter(|_| !waiting_for_clock).map(|pos| {
+                    (pos - delay_sec + self.scene.config.lyric_offset_sec as f64).max(0.0)
                 });
+                // A late response, alignment swap or clock correction must not
+                // look like a new stanza to the director.
+                let jumped = match (self.last_lyric_pos, lyric_pos) {
+                    (Some(prev), Some(now)) => !(-0.12..=0.65).contains(&(now - prev)),
+                    (None, None) => false,
+                    _ => true,
+                };
+                if jumped || self.camera_lyrics.as_ptr() != Arc::as_ptr(&active_snap.lyrics) {
+                    self.camera_lyrics = Arc::downgrade(&active_snap.lyrics);
+                    self.scene.director.resync_lyrics();
+                }
+                self.last_lyric_pos = lyric_pos;
+                let lyric_phrase = lyric_pos.and_then(|pos| active_snap.lyrics.active_phrase_at(pos));
                 let track_progress = match (active_pos_opt, active_len_opt) {
                     (Some(pos), Some(len)) if len > 5.0 => Some((pos / len).clamp(0.0, 1.0) as f32),
                     _ => None,
@@ -617,6 +653,11 @@ impl ApplicationHandler for App {
                 if self.pending_pointer_reset {
                     self.pending_pointer_reset = false;
                     raw_input.events.push(egui::Event::PointerGone);
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    // Follow the compositor, including externally initiated changes.
+                    self.hud.fullscreen = window.fullscreen().is_some();
                 }
                 let full_output = self.egui_ctx.run(raw_input, |ctx| {
                     draw_hud(
