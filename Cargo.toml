@@ -1,6 +1,6 @@
 [package]
 name = "arualis"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Real-time high-resolution constant-Q 3D audio visualizer and autonomous cinematic music director in Rust & wgpu"
 
