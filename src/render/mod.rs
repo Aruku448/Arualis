@@ -1,3 +1,5 @@
+pub(crate) mod logo;
+
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -6,9 +8,12 @@ use winit::window::Window;
 
 use crate::visual::{BillboardDot, CameraUniform, VisualizerScene};
 
-const MAX_DOTS: usize = 65_536;
-const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UI_OVERLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+pub(crate) const MAX_DOTS: usize = 65_536;
+pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(crate) const UI_OVERLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// `vs_billboard` emits two independent triangles for each instance.
+pub(crate) const BILLBOARD_VERTICES: std::ops::Range<u32> = 0..6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -74,7 +79,7 @@ pub struct Renderer {
     instance: wgpu::Instance,
     #[allow(dead_code)]
     adapter: wgpu::Adapter,
-    pub surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
@@ -93,11 +98,8 @@ pub struct Renderer {
     composite_pipeline_hdr: Option<wgpu::RenderPipeline>,
     sdr_format: wgpu::TextureFormat,
     pub hdr_surface_supported: bool,
-    current_hdr_active: bool,
     #[cfg(target_os = "windows")]
     win_hwnd: Option<isize>,
-    #[cfg(target_os = "windows")]
-    hdr_format_capable: bool,
     #[cfg(target_os = "windows")]
     win_sdr_white_scale: f32,
     #[cfg(target_os = "windows")]
@@ -167,19 +169,16 @@ impl Renderer {
             .copied()
             .find(|f| f.is_srgb())
             .unwrap_or(caps.formats[0]);
-        #[cfg_attr(target_os = "android", allow(unused_variables))]
-        let hdr_format_capable = caps.formats.contains(&wgpu::TextureFormat::Rgba16Float);
+        // Windows can enable HDR after startup or when moving to a different monitor.
+        // Build the pipeline from format support, independently of the initial display mode.
+        let hdr_format_capable = !cfg!(target_os = "android") && caps.formats.contains(&HDR_FORMAT);
         #[cfg(target_os = "windows")]
         let win_hdr_info = win_hdr::query_monitor_hdr_info(win_hwnd);
         #[cfg(target_os = "windows")]
         let hdr_surface_supported = hdr_format_capable && win_hdr_info.hdr_enabled;
-        // On Android, exposing an uncalibrated Rgba16Float scRGB swapchain without Android
-        // SurfaceControl HDR headroom negotiation causes the OS HDR brightness manager to fight
-        // with in-app brightness/bloom controls. Keep the internal 16-bit Linear BT.2020 + AgX
-        // pipeline and present cleanly to sRGB!
-        #[cfg(target_os = "android")]
-        let hdr_surface_supported = false;
-        #[cfg(not(any(target_os = "windows", target_os = "android")))]
+        // Android keeps the internal HDR scene but presents SDR until the app
+        // can negotiate HDR headroom with SurfaceControl.
+        #[cfg(not(target_os = "windows"))]
         let hdr_surface_supported = hdr_format_capable;
 
         #[cfg(target_os = "windows")]
@@ -201,8 +200,7 @@ impl Renderer {
         );
         let format = sdr_format;
 
-        // Prefer Mailbox on desktop (zero-tearing VSync without blocking Wayland/KWin resize!),
-        // and Fifo on Android (SurfaceFlinger native VSync, avoids thermal throttling / driver quirks).
+        // Prefer the latest frame on desktop and pace Android through SurfaceFlinger.
         #[cfg(target_os = "android")]
         let present_mode = wgpu::PresentMode::Fifo;
         #[cfg(not(target_os = "android"))]
@@ -309,57 +307,8 @@ impl Renderer {
         });
 
         // 2. Crisp HDR Billboard Orbs & Soft Vertical Light Beams -> HDR_FORMAT
-        let dot_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<BillboardDot>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        };
-
-        let billboard_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("HDR Crisp Orb & Beam Pipeline"),
-            layout: Some(&scene_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_billboard"),
-                buffers: &[dot_layout],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_billboard"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(additive_blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
+        let billboard_pipeline =
+            create_billboard_pipeline(&device, &shader, &scene_layout, additive_blend);
 
         // 3. 4-Mip Pyramid Bloom Pipelines
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -559,14 +508,8 @@ impl Renderer {
         };
 
         let composite_pipeline_sdr = mk_composite(sdr_format, "AgX SDR Composite Pipeline");
-        let composite_pipeline_hdr = if hdr_surface_supported {
-            Some(mk_composite(
-                wgpu::TextureFormat::Rgba16Float,
-                "AgX HDR scRGB Composite Pipeline",
-            ))
-        } else {
-            None
-        };
+        let composite_pipeline_hdr = hdr_format_capable
+            .then(|| mk_composite(HDR_FORMAT, "AgX HDR scRGB Composite Pipeline"));
 
         let composite_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Composite Params"),
@@ -605,12 +548,14 @@ impl Renderer {
 
         // Single offscreen Rgba8UnormSrgb egui renderer — composited linearly in fs_composite
         // so both SDR and HDR (Rgba16Float scRGB) get crisp sRGB-decoded UI without milky washout!
-        let egui_renderer = egui_wgpu::Renderer::new(&device, UI_OVERLAY_FORMAT, None, 1, false);
+        let mut egui_renderer =
+            egui_wgpu::Renderer::new(&device, UI_OVERLAY_FORMAT, None, 1, false);
+        logo::install(&mut egui_renderer, &device, &queue);
 
         Self {
             instance,
             adapter,
-            surface,
+            surface: Some(surface),
             device,
             queue,
             config,
@@ -626,11 +571,8 @@ impl Renderer {
             composite_pipeline_hdr,
             sdr_format,
             hdr_surface_supported,
-            current_hdr_active: false,
             #[cfg(target_os = "windows")]
             win_hwnd,
-            #[cfg(target_os = "windows")]
-            hdr_format_capable,
             #[cfg(target_os = "windows")]
             win_sdr_white_scale: win_hdr_info.sdr_white_scale,
             #[cfg(target_os = "windows")]
@@ -645,9 +587,14 @@ impl Renderer {
         }
     }
 
-    /// Recreate the `wgpu::Surface` after Android `suspended()` -> `resumed()` lifecycle
-    /// transitions where the OS destroys and recreates the `ANativeWindow`, keeping the
-    /// GPU device, render pipelines, and egui font/cover textures intact.
+    /// Drop the swapchain before Android's suspend callback returns. The device,
+    /// pipelines and UI textures can outlive the native window.
+    #[cfg(target_os = "android")]
+    pub fn suspend_surface(&mut self) {
+        self.surface = None;
+        self.pending_size = None;
+    }
+
     #[cfg(target_os = "android")]
     pub fn recreate_surface(&mut self, window: Arc<Window>) {
         let size = window.inner_size();
@@ -657,21 +604,11 @@ impl Renderer {
                 if !caps.alpha_modes.is_empty() {
                     self.config.alpha_mode = caps.alpha_modes[0];
                 }
-                self.surface = surface;
-                self.size = size;
-                self.config.width = size.width.max(1);
-                self.config.height = size.height.max(1);
-                self.pending_size = None;
-                self.surface.configure(&self.device, &self.config);
-                self.pyramid = create_bloom_pyramid(
-                    &self.device,
-                    self.config.width,
-                    self.config.height,
-                    &self.mip_bgl,
-                    &self.composite_bgl,
-                    &self.linear_sampler,
-                    &self.composite_uniform,
-                );
+                self.surface = Some(surface);
+                self.force_reconfigure(winit::dpi::PhysicalSize::new(
+                    size.width.max(1),
+                    size.height.max(1),
+                ));
             }
             Err(e) => log::error!("Failed to recreate Android wgpu surface: {e}"),
         }
@@ -688,6 +625,9 @@ impl Renderer {
 
     /// Force-reconfigure on `SurfaceError::Lost | Outdated`.
     pub fn force_reconfigure(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
+        let Some(surface) = &self.surface else {
+            return;
+        };
         if new_size.width == 0 || new_size.height == 0 {
             return;
         }
@@ -695,7 +635,7 @@ impl Renderer {
         self.config.width = new_size.width;
         self.config.height = new_size.height;
         self.pending_size = None;
-        self.surface.configure(&self.device, &self.config);
+        surface.configure(&self.device, &self.config);
         self.pyramid = create_bloom_pyramid(
             &self.device,
             self.config.width,
@@ -715,6 +655,9 @@ impl Renderer {
         screen_descriptor: egui_wgpu::ScreenDescriptor,
         hud_glass: HudGlassSpecs,
     ) -> Result<(), wgpu::SurfaceError> {
+        let Some(surface) = &self.surface else {
+            return Ok(());
+        };
         let mut need_configure = false;
         let mut need_pyramid = false;
 
@@ -737,7 +680,7 @@ impl Renderer {
         if self.last_hdr_probe.elapsed() >= std::time::Duration::from_millis(1500) {
             self.last_hdr_probe = std::time::Instant::now();
             let info = win_hdr::query_monitor_hdr_info(self.win_hwnd);
-            let new_supported = self.hdr_format_capable && info.hdr_enabled;
+            let new_supported = self.composite_pipeline_hdr.is_some() && info.hdr_enabled;
             if new_supported != self.hdr_surface_supported
                 || (info.sdr_white_scale - self.win_sdr_white_scale).abs() > 0.02
             {
@@ -752,18 +695,17 @@ impl Renderer {
             }
         }
 
-        // Live swapchain reconfiguration when toggling between SDR (Rgba8UnormSrgb)
-        // and Native HDR (Rgba16Float scRGB Linear) — both egui renderers stay alive so
-        // font atlas & album cover textures are NEVER lost!
-        let want_hdr = scene.config.output_color == crate::visual::OutputColorMode::HdrBt2020Pq
-            && self.hdr_surface_supported;
-        if want_hdr != self.current_hdr_active {
-            self.current_hdr_active = want_hdr;
-            self.config.format = if want_hdr {
-                wgpu::TextureFormat::Rgba16Float
-            } else {
-                self.sdr_format
-            };
+        // Keep the swapchain, pipeline target and shader output mode in sync.
+        let hdr = self.composite_pipeline_hdr.as_ref().filter(|_| {
+            self.hdr_surface_supported
+                && scene.config.output_color == crate::visual::OutputColorMode::HdrBt2020Pq
+        });
+        let (active_composite, format, output_mode) = match hdr {
+            Some(pipeline) => (pipeline, HDR_FORMAT, 1.0),
+            None => (&self.composite_pipeline_sdr, self.sdr_format, 0.0),
+        };
+        if self.config.format != format {
+            self.config.format = format;
             need_configure = true;
         }
 
@@ -772,7 +714,7 @@ impl Renderer {
         }
 
         if need_configure {
-            self.surface.configure(&self.device, &self.config);
+            surface.configure(&self.device, &self.config);
         }
         if need_pyramid {
             self.pyramid = create_bloom_pyramid(
@@ -786,7 +728,7 @@ impl Renderer {
             );
         }
 
-        let output = self.surface.get_current_texture()?;
+        let output = surface.get_current_texture()?;
         let swap_view = output
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -796,7 +738,6 @@ impl Renderer {
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&cam_u));
 
-        let output_mode = if self.current_hdr_active { 1.0_f32 } else { 0.0_f32 };
         let ppp = full_output.pixels_per_point;
         let _ = screen_descriptor;
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
@@ -920,7 +861,7 @@ impl Renderer {
             if dot_count > 0 {
                 rpass.set_pipeline(&self.billboard_pipeline);
                 rpass.set_vertex_buffer(0, self.dot_instance_buffer.slice(..));
-                rpass.draw(0..6, 0..dot_count as u32);
+                rpass.draw(BILLBOARD_VERTICES, 0..dot_count as u32);
             }
         }
 
@@ -977,18 +918,14 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            self.egui_renderer
-                .render(&mut rpass.forget_lifetime(), &paint_jobs, &screen_descriptor);
+            self.egui_renderer.render(
+                &mut rpass.forget_lifetime(),
+                &paint_jobs,
+                &screen_descriptor,
+            );
         }
 
         // PASS 10: AgX Composite + Linear UI Overlay (HDR scRGB or SDR Rec.709 -> swapchain)
-        let active_composite = if self.current_hdr_active {
-            self.composite_pipeline_hdr
-                .as_ref()
-                .unwrap_or(&self.composite_pipeline_sdr)
-        } else {
-            &self.composite_pipeline_sdr
-        };
         run_fs_pass(
             &mut encoder,
             "AgX Composite",
@@ -1006,6 +943,49 @@ impl Renderer {
         output.present();
         Ok(())
     }
+}
+
+pub(crate) fn create_billboard_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    scene_layout: &wgpu::PipelineLayout,
+    additive_blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+    let dot_layout = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<BillboardDot>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+    };
+
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("HDR Crisp Orb & Beam Pipeline"),
+        layout: Some(scene_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_billboard"),
+            buffers: &[dot_layout],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_billboard"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: HDR_FORMAT,
+                blend: Some(additive_blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
 }
 
 fn run_fs_pass(
@@ -1088,7 +1068,12 @@ fn create_bloom_pyramid(
         create_hdr_tex(device, sizes[3].0, sizes[3].1, "Bloom Mip 3"),
     ];
 
-    let mk_bg = |label: &str, src: &wgpu::TextureView, src_w: u32, src_h: u32, threshold: f32, radius: f32| {
+    let mk_bg = |label: &str,
+                 src: &wgpu::TextureView,
+                 src_w: u32,
+                 src_h: u32,
+                 threshold: f32,
+                 radius: f32| {
         let params = MipParams {
             texel_size: [1.0 / src_w.max(1) as f32, 1.0 / src_h.max(1) as f32],
             threshold,
@@ -1178,20 +1163,19 @@ mod win_hdr {
     use std::ffi::c_void;
     use std::mem::size_of;
 
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use winit::window::Window;
     use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
         DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
         DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
         DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
-        QueryDisplayConfig,
+        DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
     };
     use windows::Win32::Foundation::{HWND, WIN32_ERROR};
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
     };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
 
     #[derive(Clone, Copy, Debug)]
     pub struct WinMonitorHdrInfo {

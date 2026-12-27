@@ -17,9 +17,9 @@ var<uniform> cam: CameraUniform;
 struct DotInstance {
     // xyz = world center, w = billboard radius (for shafts: half-width)
     @location(0) pos_radius: vec4<f32>,
-    // rgb = linear HDR color, w = brightness/intensity
+    // rgb = sRGB palette color, w = linear intensity multiplier
     @location(1) color_alpha: vec4<f32>,
-    // x = height_stretch (1.0 = circular orb, >1.0 = vertical light beam/flare), y = sharpness, z = unused, w = unused
+    // x = beam height (>1.5), y > 1.5 = aurora, z < -0.5 = reflection, w = spectral activity
     @location(2) shape: vec4<f32>,
 };
 
@@ -359,7 +359,7 @@ fn fs_bloom_upsample(in: FullscreenOut) -> @location(0) vec4<f32> {
     return vec4<f32>(col, 1.0);
 }
 
-// ==================== 4. EXACT AgX (SDR Rec.709 & Native HDR scRGB/BT.2020) ====================
+// ==================== 4. Tone mapping (SDR Rec.709 and HDR scRGB) ====================
 
 @group(0) @binding(0) var hdr_scene_tex: texture_2d<f32>;
 @group(0) @binding(1) var bloom_tex: texture_2d<f32>;
@@ -429,10 +429,7 @@ fn eval_frosted_glass(
 
     let mask = smoothstep(1.0, -1.0, d) * alpha;
     if (mask > 0.001) {
-        // True multi-scale Gaussian frosted glass:
-        // 1) Local 9-tap Gaussian blur of the full HDR scene (`hdr_tex`) so sharp 3D dots NEVER
-        //    bleed unblurred through the console even at lower `glass_opacity`!
-        // 2) Wide 1/16-res (`bloom_coarse_tex`) + mid-res (`bloom_tex`) diffusion for creamy bokeh.
+        // Combine a 9-tap local HDR blur with two scales of the bloom pyramid.
         let r_scale = max(comp.glass_tuning.x, 0.25);
         let lo = vec2<f32>(0.004);
         let hi = vec2<f32>(0.996);
@@ -476,8 +473,7 @@ fn eval_frosted_glass(
 
         let frost = wash * 0.62 + mid_frost * 0.24 + scene_blur * 0.14;
 
-        // Album-tinted deep smoked obsidian frosted glass base with contrast-safe luminance ceiling:
-        // guarantees crisp readability (>= 7:1 white text contrast) even over intense 3D highlights!
+        // Limit backdrop luminance to keep text legible over bright highlights.
         let local_uv = clamp(rel / max(rect.zw * 2.0, vec2<f32>(1.0)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         let diag = clamp(local_uv.x * 0.6 + local_uv.y * 0.4, 0.0, 1.0);
         let atmo_tint_srgb = mix(comp.bg_col0.rgb, comp.bg_col2.rgb, diag);
@@ -503,7 +499,7 @@ fn eval_frosted_glass(
     return out;
 }
 
-// Exact HDR Rec.2020 AgX curve (Inset -> Hyperbolic Shoulder -> Punchy Look -> Inverse Outset)
+// AgX-inspired curve with a hyperbolic shoulder in linear Rec.2020.
 fn agx_hdr_rec2020(x: vec3<f32>, peak: f32, shoulder_start: f32, exponent: f32, sat: f32) -> vec3<f32> {
     let inset = 0.16;
     var v = max(mix(x, vec3<f32>(luma_rec2020(x)), inset), vec3<f32>(0.0));
@@ -545,6 +541,10 @@ fn gamut_map_2020_to_scrgb_hdr(c2020: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
+    return composite_color(in);
+}
+
+fn composite_color(in: FullscreenOut) -> vec4<f32> {
     let scene_2020 = textureSample(hdr_scene_tex, comp_sampler, in.uv).rgb;
     let bloom_2020 = textureSample(bloom_tex, comp_sampler, in.uv).rgb;
 

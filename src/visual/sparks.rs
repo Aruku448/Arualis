@@ -60,6 +60,7 @@ impl SparkSystem {
         cover_stops: &[[f32; 3]; 3],
         track_hue: f32,
         track_rot: f32,
+        #[cfg(feature = "kairo")] chapter: Option<&super::kairo::Chapter>,
         sample_cover: F,
     ) where
         F: Fn(f32, f32) -> [f32; 3],
@@ -117,11 +118,9 @@ impl SparkSystem {
         }
         let mean_rise = sum_rise / FIELD_COLS as f32;
 
-        let dynamic_punch = (max_rise * 7.5
-            + mean_rise * 26.0
-            + spectral_flux * 0.22
-            + beat_impulse * 1.15)
-            .clamp(0.0, 3.2);
+        let dynamic_punch =
+            (max_rise * 7.5 + mean_rise * 26.0 + spectral_flux * 0.22 + beat_impulse * 1.15)
+                .clamp(0.0, 3.2);
 
         if dynamic_punch < 0.20 {
             return;
@@ -177,6 +176,8 @@ impl SparkSystem {
                 palette.sample_u_with_cover(u_color, c, e, cover_stops)
             };
 
+            #[cfg(feature = "kairo")]
+            let col = chapter.map_or(col, |page| page.color(e));
             let is_ballistic = self.rand_01() < 0.65;
             let power = (0.75 + 0.55 * dynamic_punch + 2.2 * r_c).clamp(0.75, 2.4);
             let (vx, vy, vz, life, radius) = if is_ballistic {

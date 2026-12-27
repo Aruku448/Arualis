@@ -2,20 +2,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+#[cfg(feature = "onnx-align")]
+use super::onnx_align::StreamAudioRecorder;
 use crate::dsp::{
     AudioFrameMetrics, BeatDetector, CenterVocalDetector, PrismatonConfig, PrismatonDsp,
     SpectrumBridge,
 };
-#[cfg(feature = "onnx-align")]
-use super::onnx_align::StreamAudioRecorder;
 
-/// Captures live system audio output at the DAC's **native sample rate**
-/// (PipeWire/PulseAudio `parec` on Linux; native WASAPI Loopback on Windows)
-/// and feeds it directly into `PrismatonDsp` + `BeatDetector` -> lock-free `SpectrumBridge`.
+/// Feed Prismaton and beat detection at the negotiated capture rate.
+/// The OS mix rate can differ from the physical converter clock.
 pub struct SystemLoopbackCapture {
     stop_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     pub capture_rate: u32,
+    #[cfg(target_os = "linux")]
+    child: std::process::Child,
 }
 
 impl SystemLoopbackCapture {
@@ -64,16 +65,28 @@ impl SystemLoopbackCapture {
         }
     }
 
+    pub(super) fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     pub fn stop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
         self.stop_flag.store(true, Ordering::Relaxed);
         #[cfg(target_os = "android")]
         {
             crate::android_bridge::stop_audio_capture();
             crate::android_bridge::notify_loopback_waiters();
         }
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        // A stalled sink can leave read_exact blocked indefinitely. Kill the
+        // producer before joining its reader, then reap the child.
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
+        let _ = handle.join();
     }
 }
 
@@ -137,9 +150,7 @@ impl LoopbackDspPipeline {
         let sr_f = sample_rate as f32;
         let init_cfg = *dsp_config.lock().unwrap_or_else(|e| e.into_inner());
         // Maintain ~10.67 ms DSP publish cadence regardless of 44.1 / 48 / 96 / 192 kHz!
-        let block_frames = ((sample_rate as f64 / 48_000.0) * 512.0)
-            .round()
-            .max(256.0) as usize;
+        let block_frames = ((sample_rate as f64 / 48_000.0) * 512.0).round().max(256.0) as usize;
         let block_dt = block_frames as f64 / sample_rate as f64;
         let seen_epoch = track_epoch.load(Ordering::Relaxed);
         #[cfg(feature = "onnx-align")]
@@ -181,6 +192,7 @@ impl LoopbackDspPipeline {
                 self.seen_epoch = cur_epoch;
                 self.beat.reset();
                 self.vocal_det.reset();
+                self.dsp.reset_spectral_motion();
                 self.agc_env = 0.14;
                 #[cfg(feature = "onnx-align")]
                 {
@@ -289,6 +301,7 @@ impl LoopbackDspPipeline {
             estimated_bpm,
             vocal_presence,
             vocal_onset,
+            spectral_motion: Some(self.dsp.spectral_motion()),
             sample_rate: self.sr_f,
         };
         self.bridge.publish(&metrics);
@@ -299,7 +312,7 @@ impl LoopbackDspPipeline {
 mod linux_impl {
     use super::*;
     use std::io::Read;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
 
     pub fn start(
         bridge: Arc<SpectrumBridge>,
@@ -334,7 +347,6 @@ mod linux_impl {
             .name("pipewire-loopback-dsp".to_string())
             .spawn(move || {
                 run_capture_loop(
-                    child,
                     stdout,
                     native_rate,
                     bridge,
@@ -345,18 +357,22 @@ mod linux_impl {
                     stream_recorder,
                 );
             })
-            .map_err(|e| format!("Failed to spawn loopback thread: {e}"))?;
+            .map_err(|e| {
+                let _ = child.kill();
+                let _ = child.wait();
+                format!("Failed to spawn loopback thread: {e}")
+            })?;
 
         log::info!("PipeWire loopback attached to {monitor_dev} @ {native_rate} Hz");
         Ok(SystemLoopbackCapture {
             stop_flag,
             handle: Some(handle),
             capture_rate: native_rate,
+            child,
         })
     }
 
     fn run_capture_loop(
-        mut child: Child,
         mut stdout: std::process::ChildStdout,
         sample_rate: u32,
         bridge: Arc<SpectrumBridge>,
@@ -380,58 +396,20 @@ mod linux_impl {
             if stdout.read_exact(&mut raw_buf).is_err() {
                 break;
             }
-            for frame in raw_buf.chunks_exact(8) {
+            for frame in raw_buf.as_chunks::<8>().0 {
                 let l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
                 let r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
                 pipe.push_stereo(l, r);
             }
         }
-
-        let _ = child.kill();
-        let _ = child.wait();
     }
 
-    /// Detect PipeWire/PulseAudio default sink name & its ACTUAL current running sample rate
-    /// (e.g. 44100/48000/192000 Hz) so attaching/detaching `parec` NEVER forces PipeWire to
-    /// re-clock the USB DAC hardware PLL and cause brief system audio silence on exit!
     fn detect_pipewire_default_sink() -> (String, u32) {
-        let sink = Command::new("pactl")
-            .arg("get-default-sink")
-            .output()
-            .ok()
-            .and_then(|o| {
-                if o.status.success() {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    if !s.is_empty() { Some(s) } else { None }
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| "@DEFAULT_SINK@".to_string());
-
-        // First prefer the default sink's ACTUAL running rate from `pactl list sinks short`
-        let live_sink_rate = Command::new("pactl")
-            .args(["list", "sinks", "short"])
-            .output()
-            .ok()
-            .and_then(|o| {
-                let txt = String::from_utf8_lossy(&o.stdout);
-                for line in txt.lines() {
-                    if line.contains(&sink) {
-                        for tok in line.split_whitespace() {
-                            if let Some(hz_s) = tok.strip_suffix("Hz") {
-                                if let Ok(hz) = hz_s.parse::<u32>() {
-                                    return Some(hz.clamp(44_100, 384_000));
-                                }
-                            }
-                        }
-                    }
-                }
-                None
-            });
-
+        let (sink, live_sink_rate) = crate::audio::device::default_sink()
+            .unwrap_or_else(|| ("@DEFAULT_SINK@".to_owned(), None));
         let rate = live_sink_rate.unwrap_or_else(|| {
             Command::new("pactl")
+                .env("LC_ALL", "C")
                 .arg("info")
                 .output()
                 .ok()
@@ -464,17 +442,17 @@ mod windows_impl {
     use std::time::{Duration, Instant};
 
     use windows::Win32::Media::Audio::{
-        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-        IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-        WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
+        eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
     };
     use windows::Win32::Media::KernelStreaming::{
         KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
     };
     use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-        CoUninitialize,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
     };
 
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -587,7 +565,7 @@ mod windows_impl {
 
         while !stop_flag.load(Ordering::Relaxed) {
             let mut got_any = false;
-            loop {
+            while !stop_flag.load(Ordering::Relaxed) {
                 let packet_len = match unsafe { capture_client.GetNextPacketSize() } {
                     Ok(n) => n,
                     Err(e) => {
@@ -605,21 +583,15 @@ mod windows_impl {
                 let mut num_frames = 0u32;
                 let mut flags = 0u32;
                 if let Err(e) = unsafe {
-                    capture_client.GetBuffer(
-                        &mut data_ptr,
-                        &mut num_frames,
-                        &mut flags,
-                        None,
-                        None,
-                    )
+                    capture_client.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
                 } {
                     log::warn!("WASAPI GetBuffer failed: {e}");
                     stop_flag.store(true, Ordering::Relaxed);
                     break;
                 }
 
-                let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
-                    || data_ptr.is_null();
+                let is_silent =
+                    (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
                 let frames = num_frames as usize;
 
                 if is_silent {
@@ -632,13 +604,10 @@ mod windows_impl {
                             };
                             let frame_stride = channels * 4;
                             for frame in bytes.chunks_exact(frame_stride) {
-                                let l = f32::from_le_bytes([
-                                    frame[0], frame[1], frame[2], frame[3],
-                                ]);
+                                let l =
+                                    f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
                                 let r = if channels >= 2 {
-                                    f32::from_le_bytes([
-                                        frame[4], frame[5], frame[6], frame[7],
-                                    ])
+                                    f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]])
                                 } else {
                                     l
                                 };
@@ -666,14 +635,12 @@ mod windows_impl {
                             };
                             let frame_stride = channels * 4;
                             for frame in bytes.chunks_exact(frame_stride) {
-                                let l = i32::from_le_bytes([
-                                    frame[0], frame[1], frame[2], frame[3],
-                                ]) as f32
+                                let l = i32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]])
+                                    as f32
                                     / 2_147_483_648.0;
                                 let r = if channels >= 2 {
-                                    i32::from_le_bytes([
-                                        frame[4], frame[5], frame[6], frame[7],
-                                    ]) as f32
+                                    i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]])
+                                        as f32
                                         / 2_147_483_648.0
                                 } else {
                                     l
@@ -704,8 +671,16 @@ mod windows_impl {
         let _ = unsafe { audio_client.Stop() };
     }
 
-    unsafe fn setup_wasapi_client(
-    ) -> Result<(IAudioClient, IAudioCaptureClient, u32, usize, SampleEncoding), String> {
+    unsafe fn setup_wasapi_client() -> Result<
+        (
+            IAudioClient,
+            IAudioCaptureClient,
+            u32,
+            usize,
+            SampleEncoding,
+        ),
+        String,
+    > {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("MMDeviceEnumerator failed: {e}"))?;
@@ -755,7 +730,13 @@ mod windows_impl {
             .Start()
             .map_err(|e| format!("IAudioClient::Start failed: {e}"))?;
 
-        Ok((audio_client, capture_client, sample_rate, channels, encoding))
+        Ok((
+            audio_client,
+            capture_client,
+            sample_rate,
+            channels,
+            encoding,
+        ))
     }
 
     unsafe fn detect_encoding(
@@ -783,10 +764,14 @@ mod windows_impl {
                 return match bits {
                     16 => Ok(SampleEncoding::Pcm16),
                     32 => Ok(SampleEncoding::Pcm32),
-                    _ => Err(format!("Unsupported WASAPI extensible PCM bit depth: {bits}")),
+                    _ => Err(format!(
+                        "Unsupported WASAPI extensible PCM bit depth: {bits}"
+                    )),
                 };
             }
-            return Err(format!("Unsupported WASAPI SubFormat: {sub:?} ({bits} bits)"));
+            return Err(format!(
+                "Unsupported WASAPI SubFormat: {sub:?} ({bits} bits)"
+            ));
         }
         Err(format!(
             "Unsupported WASAPI mix format tag={format_tag:#x}, bits={bits}"

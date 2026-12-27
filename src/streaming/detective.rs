@@ -743,11 +743,12 @@ fn cover_cache_keys(clues: &TrackClues) -> (Option<String>, Option<String>) {
     let nalb = normalize_match_str(&clues.clean_album);
     let nt = normalize_match_str(&clues.core_title);
 
-    let album_key = if !nalb.is_empty() && nalb.len() >= 2 && nalb != "single" && nalb != "unknownalbum" {
-        Some(format!("alb:{na}|{nalb}"))
-    } else {
-        None
-    };
+    let album_key =
+        if !nalb.is_empty() && nalb.len() >= 2 && nalb != "single" && nalb != "unknownalbum" {
+            Some(format!("alb:{na}|{nalb}"))
+        } else {
+            None
+        };
     let track_key = if !nt.is_empty() {
         Some(format!("trk:{na}|{nt}"))
     } else {
@@ -865,7 +866,10 @@ fn split_dirty_video_title(title: &mut String, artist: &mut String) {
         " | YouTube",
         " - NetEase Cloud Music",
     ] {
-        if let Some(idx) = title.to_ascii_lowercase().find(&suffix.to_ascii_lowercase()) {
+        if let Some(idx) = title
+            .to_ascii_lowercase()
+            .find(&suffix.to_ascii_lowercase())
+        {
             title.truncate(idx);
         }
     }
@@ -893,7 +897,8 @@ fn split_dirty_video_title(title: &mut String, artist: &mut String) {
         if let Some(open) = title.find('「') {
             if let Some(close_rel) = title[open + '「'.len_utf8()..].find('」') {
                 let left = title[..open].trim();
-                let inner = title[open + '「'.len_utf8()..open + '「'.len_utf8() + close_rel].trim();
+                let inner =
+                    title[open + '「'.len_utf8()..open + '「'.len_utf8() + close_rel].trim();
                 if !left.is_empty() && !inner.is_empty() {
                     *artist = left.to_string();
                     *title = inner.to_string();
@@ -1042,7 +1047,10 @@ fn strip_artist_noise(s: &str) -> String {
 fn strip_album_noise(s: &str) -> String {
     let mut out = strip_title_noise(s);
     for suffix in [" - Single", " - EP", " (Single)", " (EP)"] {
-        if out.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+        if out
+            .to_ascii_lowercase()
+            .ends_with(&suffix.to_ascii_lowercase())
+        {
             let new_len = out.len().saturating_sub(suffix.len());
             out.truncate(new_len);
             out = out.trim().to_string();
@@ -1099,10 +1107,7 @@ pub fn extract_artist_tokens(artist: &str) -> Vec<String> {
         .replace(" featuring ", "\n")
         .replace(" & ", "\n")
         .replace(" / ", "\n")
-        .replace('/', "\n")
-        .replace('、', "\n")
-        .replace(';', "\n")
-        .replace('；', "\n")
+        .replace(['/', '、', ';', '；'], "\n")
         .replace(" × ", "\n")
         .replace(" x ", "\n");
 
@@ -1183,10 +1188,7 @@ mod tests {
             infer_region(Some(480), "", "zh-CN"),
             RegionProfile::MainlandChina
         );
-        assert_eq!(
-            infer_region(Some(480), "", "en-SG"),
-            RegionProfile::Global
-        );
+        assert_eq!(infer_region(Some(480), "", "en-SG"), RegionProfile::Global);
         assert_eq!(
             infer_region(Some(540), "Asia/Tokyo", "ja-JP"),
             RegionProfile::Japan
@@ -1257,7 +1259,10 @@ mod tests {
             },
             true,
         );
-        assert!(right >= 80, "Right candidate should score high, got {right}");
+        assert!(
+            right >= 80,
+            "Right candidate should score high, got {right}"
+        );
         assert!(
             wrong_artist < 25,
             "Wrong artist should be heavily penalized, got {wrong_artist}"

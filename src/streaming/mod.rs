@@ -1,6 +1,10 @@
 pub mod color_extract;
 pub mod detective;
+pub(crate) mod lite;
+mod local_analysis;
+mod local_metadata;
 pub mod loopback;
+pub(crate) mod lyric_timing;
 pub mod lyrics;
 pub mod mpris;
 pub mod offline_align;
@@ -37,6 +41,8 @@ pub struct StreamingSnapshot {
     pub track_seed: u64,
     pub atmosphere: CoverAtmosphere,
     pub atmosphere_version: u64,
+    // Pending artwork and the published palette advance independently.
+    cover_request: u64,
     pub lyrics: Arc<SyncedLyrics>,
     pub local_cues: Option<LocalCoverCues>,
 }
@@ -50,12 +56,21 @@ pub struct StreamingHub {
     snapshot: Arc<Mutex<StreamingSnapshot>>,
     local_snapshot: Arc<Mutex<StreamingSnapshot>>,
     local_epoch: Arc<AtomicU64>,
+    metadata: std::sync::OnceLock<local_metadata::Workers>,
     #[cfg(feature = "onnx-align")]
     stream_recorder: Arc<Mutex<onnx_align::StreamAudioRecorder>>,
     pending_cmd: Arc<Mutex<Option<MprisCommand>>>,
     loopback: Option<SystemLoopbackCapture>,
+    #[cfg(not(target_os = "android"))]
+    capture_started: std::time::Instant,
     pub loopback_active: bool,
     pub loopback_status: String,
+}
+
+impl Drop for StreamingHub {
+    fn drop(&mut self) {
+        self.local_epoch.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl StreamingHub {
@@ -72,7 +87,7 @@ impl StreamingHub {
 
         // Spawn background MPRIS + Cover Color + Lyrics watcher thread
         let snap_bg = Arc::clone(&snapshot);
-        let cmd_bg = Arc::clone(&pending_cmd);
+        let cmd_bg = Arc::downgrade(&pending_cmd);
         let bridge_bg = Arc::clone(&bridge);
         #[cfg(feature = "onnx-align")]
         let rec_bg = Arc::clone(&stream_recorder);
@@ -95,10 +110,13 @@ impl StreamingHub {
             snapshot,
             local_snapshot,
             local_epoch,
+            metadata: std::sync::OnceLock::new(),
             #[cfg(feature = "onnx-align")]
             stream_recorder,
             pending_cmd,
             loopback: None,
+            #[cfg(not(target_os = "android"))]
+            capture_started: std::time::Instant::now(),
             loopback_active: false,
             loopback_status: "未连接系统监听".to_string(),
         }
@@ -132,6 +150,10 @@ impl StreamingHub {
                     cap.capture_rate as f32 / 1000.0
                 );
                 self.loopback_status = msg.clone();
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.capture_started = std::time::Instant::now();
+                }
                 self.loopback = Some(cap);
                 self.loopback_active = true;
                 Ok(msg)
@@ -142,6 +164,26 @@ impl StreamingHub {
                 Err(e)
             }
         }
+    }
+
+    /// Capture can end without a route change. Reap the reader even when
+    /// the OS still reports the same default endpoint.
+    pub fn poll_loopback(&mut self) -> Option<String> {
+        if !self.loopback.as_ref()?.is_finished() {
+            return None;
+        }
+        self.disable_loopback();
+        self.bridge.publish(&Default::default());
+        // Only restart established desktop sessions. Avoid a busy retry
+        // loop on startup failure and never prompt for Android capture here.
+        #[cfg(not(target_os = "android"))]
+        if self.capture_started.elapsed() >= Duration::from_secs(2) {
+            return Some(match self.enable_loopback() {
+                Ok(msg) => msg,
+                Err(err) => format!("系统监听恢复失败 · {err}"),
+            });
+        }
+        Some("系统监听已中断，请检查音频设备后重新开启".into())
     }
 
     pub fn disable_loopback(&mut self) {
@@ -159,7 +201,10 @@ impl StreamingHub {
     }
 
     pub fn snapshot(&self) -> StreamingSnapshot {
-        self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn local_snapshot(&self) -> StreamingSnapshot {
@@ -169,9 +214,20 @@ impl StreamingHub {
             .clone()
     }
 
-    /// Asynchronously resolve album cover atmosphere & synced lyrics for a local audio file:
-    /// - Cover waterfall: embedded FLAC/MP3/M4A artwork -> sidecar folder image -> iTunes Search API
-    /// - Lyrics waterfall: sidecar `.ttml`/`.yrc`/`.lrc` -> embedded lyrics tag -> LRCLIB online API
+    pub fn clear_local_track(&self) {
+        let epoch = self.local_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut snap = self
+            .local_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *snap = StreamingSnapshot {
+            track_version: epoch,
+            atmosphere_version: snap.atmosphere_version.wrapping_add(1),
+            ..Default::default()
+        };
+    }
+
+    /// Resolve local artwork and lyrics independently before querying online providers.
     pub fn resolve_local_track(&self, track: &Arc<DecodedTrack>) {
         let my_epoch = self.local_epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let key = format!("local|{}|{}|{}", track.title, track.artist, track.album);
@@ -184,13 +240,14 @@ impl StreamingHub {
             "",
             track.source_path.as_deref(),
         );
-        let (quiet_window, fade_start) = track.thumbnail.cover_cues(track.duration_sec());
         {
-            let mut snap = self.local_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut snap = self
+                .local_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             snap.local_cues = Some(LocalCoverCues {
-                quiet_window,
-                fade_start,
                 instrumental: clues.is_instrumental,
+                ..Default::default()
             });
             snap.track_version = my_epoch;
             snap.track_seed = seed;
@@ -199,184 +256,43 @@ impl StreamingHub {
             snap.atmosphere_version += 1;
         }
 
-        // 1. Background cover-art resolution (embedded -> sidecar -> Detective online + album LRU cache)
-        let embedded_cover = track.embedded_cover.clone();
-        let src_path = track.source_path.clone();
-        let dur_c = track.duration_sec();
-        let clues_c = clues.clone();
-        let snap_c = Arc::clone(&self.local_snapshot);
-        let epoch_c = Arc::clone(&self.local_epoch);
-        thread::spawn(move || {
-            let mut resolved = embedded_cover
-                .as_deref()
-                .and_then(|bytes| color_extract::extract_atmosphere_from_bytes(bytes).ok());
-
-            if resolved.is_none() {
-                if let Some(ref p) = src_path {
-                    resolved = find_sidecar_cover(p)
-                        .and_then(|cp| std::fs::read(cp).ok())
-                        .and_then(|b| color_extract::extract_atmosphere_from_bytes(&b).ok());
-                }
-            }
-
-            if let Some(ref atmo) = resolved {
-                detective::store_cached_cover(&clues_c, atmo);
-            } else {
-                resolved = color_extract::fetch_online_cover_with_clues(&clues_c, dur_c).ok();
-            }
-
-            if let Some(atmo) = resolved {
-                if epoch_c.load(Ordering::Relaxed) == my_epoch {
-                    let mut snap = snap_c.lock().unwrap_or_else(|e| e.into_inner());
-                    snap.atmosphere = atmo;
-                    snap.atmosphere_version += 1;
-                }
-            }
-        });
-
-        // 2. Two-Stage Background Lyrics Pipeline (Play Immediately -> Seamless Acoustic Takeover!):
-        //    Stage A: Resolve sidecar/embedded/online lyrics and publish IMMEDIATELY so lyrics scroll
-        //             right away while the song plays (zero waiting!).
-        //    Stage B: In parallel while playing, run 100 Hz (10 ms) Stereo M/S STFT + Viterbi DP
-        //             offline alignment on the full PCM; once ready, atomically swap `snap.lyrics`
-        //             WITHOUT bumping `track_version` so springs smoothly take over with zero jump!
-        let track_l = Arc::clone(track);
-        let clues_l = clues;
-        let snap_l = Arc::clone(&self.local_snapshot);
-        let epoch_l = Arc::clone(&self.local_epoch);
-        thread::spawn(move || {
-            let mut from_online = false;
-            let mut lrc = track_l
-                .source_path
-                .as_deref()
-                .and_then(load_sidecar_lyrics)
-                .unwrap_or_default();
-
-            if lrc.lines.is_empty() {
-                if let Some(ref raw) = track_l.embedded_lyrics {
-                    lrc = lyrics::parse_lrc(raw);
-                }
-            }
-
-            if lrc.lines.is_empty() {
-                lrc = lyrics::fetch_synced_lyrics_with_clues(
-                    &clues_l,
-                    track_l.duration_sec(),
-                    "",
-                );
-                from_online = !lrc.lines.is_empty();
-            }
-
-            if lrc.lines.is_empty() || epoch_l.load(Ordering::Relaxed) != my_epoch {
-                return;
-            }
-
-            // Stage A: Immediate publish so lyrics appear & scroll right away while playing!
-            {
-                let mut snap = snap_l.lock().unwrap_or_else(|e| e.into_inner());
-                if epoch_l.load(Ordering::Relaxed) == my_epoch {
-                    if let Some(cues) = &mut snap.local_cues {
-                        cues.instrumental |= lrc.is_instrumental_notice();
-                    }
-                    snap.lyrics = Arc::new(lrc.clone());
-                } else {
-                    return;
-                }
-            }
-
-            // Stage B: Deep offline acoustic alignment in background while playing:
-            // - In Model edition (`--features onnx-align`): check disk cache -> run SenseVoice-Small
-            //   ONNX CTC Forced Alignment (GPU ROCm/CUDA/DirectML -> automatic CPU fallback) -> cache!
-            // - In Lite edition (or when ONNX model isn't installed yet): run pure-Rust 1024-pt M/S
-            //   HPSS + 5-Harmonic HSS + Viterbi DP offline aligner!
-            let needs_words = lrc.lines.iter().any(|l| l.words.is_empty());
-            if from_online || needs_words {
-                let t_start = std::time::Instant::now();
-                #[allow(unused_mut)]
-                let mut used_onnx = false;
-
-                #[cfg(feature = "onnx-align")]
-                let cache_key = format!(
-                    "{:016x}_{}_v3",
-                    fnv1a_hash(&format!(
-                        "{}|{}|{}|{}",
-                        track_l.title,
-                        track_l.artist,
-                        track_l.samples.len(),
-                        lrc.lines.len()
-                    )),
-                    if from_online { "o" } else { "l" }
-                );
-
-                #[cfg(feature = "onnx-align")]
-                if let Some(cached) = onnx_align::load_cached_alignment(&cache_key) {
-                    lrc = cached;
-                    used_onnx = true;
-                    log::info!(
-                        "Loaded cached ONNX CTC alignment for '{}' in {} ms",
-                        track_l.title,
-                        t_start.elapsed().as_millis()
-                    );
-                }
-
-                if !used_onnx {
-                    // If online lyrics need global offset calibration, run fast cross-correlation first
-                    // (also gives Lite edition full 1024-pt HPSS+Viterbi alignment when ONNX isn't used!)
-                    #[cfg(feature = "onnx-align")]
-                    {
-                        if from_online {
-                            // Calibrate global master offset ONLY without chopping line `end_sec`
-                            let _ = offline_align::calibrate_global_offset_only(
-                                &mut lrc,
-                                &track_l.samples,
-                                track_l.sample_rate,
-                            );
-                        }
-                        if matches!(
-                            onnx_align::try_align_local_lyrics_onnx(
-                                &mut lrc,
-                                &track_l.samples,
-                                track_l.sample_rate,
-                            ),
-                            Ok(true)
-                        ) {
-                            used_onnx = true;
-                            onnx_align::save_cached_alignment(&cache_key, &lrc);
-                        }
-                    }
-
-                    if !used_onnx {
-                        let shift = offline_align::align_local_lyrics_offline(
-                            &mut lrc,
-                            &track_l.samples,
-                            track_l.sample_rate,
-                            from_online,
-                        );
-                        log::info!(
-                            "Lite 1024-pt HPSS+Viterbi alignment for '{}' finished in {} ms (shift {:+.2}s)",
-                            track_l.title,
-                            t_start.elapsed().as_millis(),
-                            shift
-                        );
-                    } else {
-                        log::info!(
-                            "ONNX SenseVoice CTC alignment for '{}' finished in {} ms",
-                            track_l.title,
-                            t_start.elapsed().as_millis()
-                        );
-                    }
-                }
-
-                // Seamless takeover: swap `snap.lyrics` in-place (preserving `track_version` & springs!)
-                if epoch_l.load(Ordering::Relaxed) == my_epoch {
-                    let mut snap = snap_l.lock().unwrap_or_else(|e| e.into_inner());
-                    if epoch_l.load(Ordering::Relaxed) == my_epoch {
-                        snap.lyrics = Arc::new(lrc);
-                    }
-                }
-            }
-        });
+        self.metadata
+            .get_or_init(|| {
+                local_metadata::Workers::new(self.local_epoch.clone(), self.local_snapshot.clone())
+            })
+            .resolve(my_epoch, track, clues);
     }
+}
+
+#[cfg(feature = "onnx-align")]
+fn local_alignment_key(track: &DecodedTrack, lyrics: &SyncedLyrics, online: bool) -> String {
+    // A duration estimate can change while the waveform scan is running.
+    // Identify the file independently of which reader reaches EOF first.
+    let source = track
+        .source_path
+        .as_deref()
+        .and_then(|path| path.metadata().ok())
+        .map(|meta| {
+            (
+                meta.len(),
+                meta.modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()),
+            )
+        });
+    // The cache stores entire lines, including translations and manual timestamps.
+    let key = serde_json::to_string(&(
+        &track.title,
+        &track.artist,
+        &track.album,
+        track.source_path.as_ref().map(|p| p.to_string_lossy()),
+        track.sample_rate,
+        source,
+        online,
+        &lyrics.lines,
+    ))
+    .expect("lyric fields are JSON values");
+    format!("{:016x}_v5", fnv1a_hash(&key))
 }
 
 fn find_sidecar_cover(audio_path: &std::path::Path) -> Option<PathBuf> {
@@ -413,12 +329,26 @@ fn load_sidecar_lyrics(audio_path: &std::path::Path) -> Option<SyncedLyrics> {
     for (ext, kind) in [("ttml", 0u8), ("yrc", 1), ("krc", 2), ("lrc", 3)] {
         let p = dir.join(format!("{stem}.{ext}"));
         if let Ok(bytes) = std::fs::read(&p) {
-            let parsed = match kind {
-                0 => String::from_utf8(bytes).ok().map(|s| lyrics::parse_ttml(&s)).unwrap_or_default(),
-                1 => String::from_utf8(bytes).ok().map(|s| lyrics::parse_yrc(&s)).unwrap_or_default(),
+            let mut parsed = match kind {
+                0 => String::from_utf8(bytes)
+                    .ok()
+                    .map(|s| lyrics::parse_ttml(&s))
+                    .unwrap_or_default(),
+                1 => String::from_utf8(bytes)
+                    .ok()
+                    .map(|s| lyrics::parse_yrc(&s))
+                    .unwrap_or_default(),
                 2 => lyrics::decode_and_parse_krc(&bytes).unwrap_or_default(),
-                _ => String::from_utf8(bytes).ok().map(|s| lyrics::parse_lrc(&s)).unwrap_or_default(),
+                _ => String::from_utf8(bytes)
+                    .ok()
+                    .map(|s| lyrics::parse_lrc(&s))
+                    .unwrap_or_default(),
             };
+            if kind == 1 && !cfg!(feature = "onnx-align") {
+                if let Ok(raw) = std::fs::read_to_string(dir.join(format!("{stem}.lrc"))) {
+                    lite::pair(&mut parsed, &lyrics::parse_lrc(&raw));
+                }
+            }
             if !parsed.lines.is_empty() {
                 return Some(parsed);
             }
@@ -627,9 +557,67 @@ impl MediaClockTracker {
     }
 }
 
+fn stream_clues(track: &MprisTrackInfo) -> detective::TrackClues {
+    detective::TrackClues::analyze(
+        &track.title,
+        &track.artist,
+        &track.album,
+        &format!("{} {}", track.player_name, track.bus_name),
+        None,
+    )
+}
+
+impl StreamingSnapshot {
+    fn clear_stream_cover(&mut self) {
+        if self.atmosphere.thumb_rgba.is_some() {
+            self.atmosphere = CoverAtmosphere::default();
+            self.atmosphere_version = self.atmosphere_version.wrapping_add(1);
+        }
+    }
+
+    // A URL identifies an album across tracks. With no URL, the search belongs
+    // to the track, including when the same player returns after disappearing.
+    fn set_stream_track(&mut self, next: Option<&MprisTrackInfo>) -> Option<u64> {
+        let changed = match (&self.track, next) {
+            (Some(old), Some(new)) => {
+                old.art_url != new.art_url
+                    || (new.art_url.is_empty()
+                        && (old.title != new.title
+                            || old.artist != new.artist
+                            || old.album != new.album
+                            || old.art_bytes.is_some() != new.art_bytes.is_some()))
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        self.track = next.cloned();
+        if !changed {
+            return None;
+        }
+        self.cover_request = self.cover_request.wrapping_add(1);
+        if next.is_none_or(|tr| tr.art_url.is_empty()) {
+            self.clear_stream_cover();
+        }
+        next.filter(|tr| !tr.art_url.is_empty() || tr.art_bytes.is_some() || !tr.title.is_empty())
+            .map(|_| self.cover_request)
+    }
+
+    fn finish_stream_cover(&mut self, ticket: u64, result: Result<CoverAtmosphere, String>) {
+        if self.cover_request != ticket {
+            return;
+        }
+        if let Ok(cover) = result {
+            self.atmosphere = cover;
+            self.atmosphere_version = self.atmosphere_version.wrapping_add(1);
+        } else {
+            self.clear_stream_cover();
+        }
+    }
+}
+
 fn mpris_watcher_loop(
     snapshot: Arc<Mutex<StreamingSnapshot>>,
-    pending_cmd: Arc<Mutex<Option<MprisCommand>>>,
+    pending_cmd: std::sync::Weak<Mutex<Option<MprisCommand>>>,
     bridge: Arc<SpectrumBridge>,
     #[cfg(feature = "onnx-align")] stream_recorder: Arc<Mutex<onnx_align::StreamAudioRecorder>>,
 ) {
@@ -639,23 +627,18 @@ fn mpris_watcher_loop(
     };
 
     let mut last_track_key = String::new();
-    let mut last_art_url = String::new();
-    let art_epoch = Arc::new(AtomicU64::new(0));
     let mut clock = MediaClockTracker::new(std::time::Instant::now());
 
-    loop {
+    while let Some(commands) = pending_cmd.upgrade() {
         let mut info = backend.poll_active();
-
-        // Execute any queued transport command (PlayPause / Next / Previous / SeekTo)
-        if let Some(cmd) = pending_cmd.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            if let Some(ref tr) = info {
-                backend.send_command(&tr.bus_name, cmd);
-            }
+        // Do not hold the transport lock while calling the media service.
+        let command = commands.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let (Some(cmd), Some(tr)) = (command, info.as_ref()) {
+            backend.send_command(&tr.bus_name, cmd);
         }
 
         if let Some(ref mut tr) = info {
             let track_key = tr.track_key();
-            let art_changed = !tr.art_url.is_empty() && tr.art_url != last_art_url;
             let track_changed = !tr.title.is_empty() && track_key != last_track_key;
 
             let raw_pos = tr.position_sec;
@@ -679,7 +662,7 @@ fn mpris_watcher_loop(
             tr.playback_rate = smooth_rate;
             tr.captured_at = smooth_captured_at;
 
-            {
+            let cover_request = {
                 let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 // When upstream omits track duration (EndTime=0), estimate a soft display
                 // duration from the loaded lyrics tail so progress bars remain meaningful.
@@ -690,8 +673,8 @@ fn mpris_watcher_loop(
                         }
                     }
                 }
-                snap.track = Some(tr.clone());
-            }
+                snap.set_stream_track(Some(tr))
+            };
 
             #[cfg(feature = "onnx-align")]
             if !track_changed {
@@ -700,31 +683,28 @@ fn mpris_watcher_loop(
                 }
             }
 
-            if art_changed {
-                last_art_url = tr.art_url.clone();
+            let clues = track_changed.then(|| stream_clues(tr));
+            if let Some(ticket) = cover_request {
                 let art_url = tr.art_url.clone();
                 let art_bytes = tr.art_bytes.clone();
+                let lookup = (art_url.is_empty() && art_bytes.is_none())
+                    .then(|| clues.clone().unwrap_or_else(|| stream_clues(tr)));
+                let duration = tr.length_sec;
                 let snap_c = Arc::clone(&snapshot);
-                let epoch_c = Arc::clone(&art_epoch);
-                let my_epoch = art_epoch.fetch_add(1, Ordering::Relaxed) + 1;
                 thread::spawn(move || {
                     let extracted = if let Some(ref bytes) = art_bytes {
                         color_extract::extract_atmosphere_from_bytes(bytes)
+                    } else if let Some(clues) = lookup {
+                        color_extract::fetch_online_cover_with_clues(&clues, duration)
                     } else {
                         color_extract::fetch_and_extract_cover(&art_url)
                     };
-                    if let Ok(atmo) = extracted {
-                        // Drop stale cover response if user already skipped to a newer album!
-                        if epoch_c.load(Ordering::Relaxed) == my_epoch {
-                            let mut snap = snap_c.lock().unwrap_or_else(|e| e.into_inner());
-                            snap.atmosphere = atmo;
-                            snap.atmosphere_version += 1;
-                        }
-                    }
+                    let mut snap = snap_c.lock().unwrap_or_else(|e| e.into_inner());
+                    snap.finish_stream_cover(ticket, extracted);
                 });
             }
 
-            if track_changed {
+            if let Some(clues) = clues {
                 last_track_key = track_key.clone();
                 let seed = fnv1a_hash(&track_key);
                 #[cfg(feature = "onnx-align")]
@@ -776,41 +756,15 @@ fn mpris_watcher_loop(
                     }
                 }
 
+                #[cfg(feature = "onnx-align")]
                 let title = tr.title.clone();
                 let artist = tr.artist.clone();
-                let album = tr.album.clone();
-                let player_fingerprint = format!("{} {}", tr.player_name, tr.bus_name);
                 let dur = tr.length_sec;
                 let mpris_hint = if !tr.mpris_url.is_empty() {
                     tr.mpris_url.clone()
                 } else {
                     tr.track_id.clone()
                 };
-                let clues = detective::TrackClues::analyze(
-                    &title,
-                    &artist,
-                    &album,
-                    &player_fingerprint,
-                    None,
-                );
-
-                // If the media player (e.g. browser / lightweight player) provided no cover art,
-                // fall back to Detective online cover lookup (NetEase + iTunes + Deezer + album cache)!
-                if !art_changed && tr.art_url.is_empty() && tr.art_bytes.is_none() {
-                    let clues_c = clues.clone();
-                    let snap_c = Arc::clone(&snapshot);
-                    let epoch_c = Arc::clone(&art_epoch);
-                    let my_epoch = art_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-                    thread::spawn(move || {
-                        if let Ok(atmo) = color_extract::fetch_online_cover_with_clues(&clues_c, dur) {
-                            if epoch_c.load(Ordering::Relaxed) == my_epoch {
-                                let mut snap = snap_c.lock().unwrap_or_else(|e| e.into_inner());
-                                snap.atmosphere = atmo;
-                                snap.atmosphere_version += 1;
-                            }
-                        }
-                    });
-                }
 
                 let snap_l = Arc::clone(&snapshot);
                 thread::spawn(move || {
@@ -825,7 +779,8 @@ fn mpris_watcher_loop(
                         return;
                     }
 
-                    let lrc = lyrics::fetch_synced_lyrics_with_clues(&clues, dur, &mpris_hint);
+                    let mut lrc = lyrics::fetch_synced_lyrics_with_clues(&clues, dur, &mpris_hint);
+                    lrc.lite.artist = lite::artist(&artist);
                     let mut snap = snap_l.lock().unwrap_or_else(|e| e.into_inner());
                     // Guard against out-of-order HTTP responses after rapid track skipping!
                     if snap.track_version == expected_ver {
@@ -835,7 +790,7 @@ fn mpris_watcher_loop(
             }
         } else {
             let mut snap = snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.track = None;
+            snap.set_stream_track(None);
         }
 
         thread::sleep(Duration::from_millis(150));
@@ -856,6 +811,100 @@ fn fnv1a_hash(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn media_track(title: &str, url: &str) -> MprisTrackInfo {
+        MprisTrackInfo {
+            title: title.into(),
+            art_url: url.into(),
+            bus_name: String::new(),
+            player_name: String::new(),
+            track_id: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            art_bytes: None,
+            mpris_url: String::new(),
+            is_playing: true,
+            length_sec: 180.,
+            position_sec: 0.,
+            playback_rate: 1.,
+            captured_at: std::time::Instant::now(),
+        }
+    }
+
+    fn cover() -> CoverAtmosphere {
+        CoverAtmosphere {
+            thumb_rgba: Some((1, 1, Arc::new(vec![0, 0, 255, 255]))),
+            stops: [[0., 0., 1.]; 3],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stream_reuses_album_but_reloads_after_missing_art_or_player() {
+        let mut snap = StreamingSnapshot::default();
+        let a = media_track("A", "file:///album");
+        let b = media_track("B", "file:///album");
+        let first = snap.set_stream_track(Some(&a)).unwrap();
+        assert!(snap.set_stream_track(Some(&b)).is_none());
+        snap.finish_stream_cover(first, Ok(cover()));
+        assert!(snap.atmosphere.thumb_rgba.is_some());
+
+        let unknown = media_track("C", "");
+        let lookup = snap.set_stream_track(Some(&unknown)).unwrap();
+        assert!(snap.atmosphere.thumb_rgba.is_none());
+        assert!(snap.set_stream_track(Some(&unknown)).is_none());
+        let second = snap.set_stream_track(Some(&a)).unwrap();
+        snap.finish_stream_cover(lookup, Ok(cover()));
+        assert!(snap.atmosphere.thumb_rgba.is_none());
+        snap.finish_stream_cover(second, Ok(cover()));
+        snap.set_stream_track(None);
+        assert!(snap.atmosphere.thumb_rgba.is_none());
+        let version = snap.atmosphere_version;
+        snap.set_stream_track(None);
+        assert_eq!(snap.atmosphere_version, version);
+        assert!(snap.set_stream_track(Some(&a)).is_some());
+    }
+
+    #[test]
+    fn stream_only_current_request_can_replace_or_clear_cover() {
+        let mut snap = StreamingSnapshot::default();
+        let a = media_track("A", "file:///a");
+        let b = media_track("B", "file:///b");
+        let old = snap.set_stream_track(Some(&a)).unwrap();
+        let current = snap.set_stream_track(Some(&b)).unwrap();
+        snap.finish_stream_cover(current, Ok(cover()));
+        snap.finish_stream_cover(old, Err("late".into()));
+        assert!(snap.atmosphere.thumb_rgba.is_some());
+        let version = snap.atmosphere_version;
+        let failed = snap.set_stream_track(Some(&a)).unwrap();
+        snap.finish_stream_cover(failed, Err("not found".into()));
+        assert!(snap.atmosphere.thumb_rgba.is_none());
+        assert_eq!(snap.atmosphere_version, version + 1);
+        assert!(snap.set_stream_track(Some(&a)).is_none());
+
+        let pending = snap.set_stream_track(Some(&b)).unwrap();
+        snap.set_stream_track(None);
+        snap.finish_stream_cover(pending, Ok(cover()));
+        assert!(snap.atmosphere.thumb_rgba.is_none());
+    }
+
+    #[cfg(feature = "onnx-align")]
+    #[test]
+    fn local_cache_distinguishes_edits_with_the_same_number_of_lines() {
+        let track = DecodedTrack {
+            sample_rate: 48_000,
+            ..Default::default()
+        };
+        let mut lyrics = lyrics::parse_lrc("[00:01.00]声");
+        let key = local_alignment_key(&track, &lyrics, false);
+        track.set_len(100_000);
+        assert_eq!(key, local_alignment_key(&track, &lyrics, false));
+        lyrics.lines[0].translation = Some("新译".into());
+        let translated = local_alignment_key(&track, &lyrics, false);
+        assert_ne!(key, translated);
+        lyrics.lines[0].time_sec += 0.25;
+        assert_ne!(translated, local_alignment_key(&track, &lyrics, false));
+    }
 
     #[test]
     fn test_clock_acoustic_onset_fallback_and_native_recovery() {
@@ -883,7 +932,10 @@ mod tests {
         assert_eq!(mode, TimelineMode::Estimated);
         assert!((rate - 1.0).abs() < 1e-6);
         // Must anchor to onset (~0.45s), NOT track_started_at (1.25s)!
-        assert!(pos > 0.35 && pos < 0.60, "Expected ~0.45s from audio onset, got {pos}");
+        assert!(
+            pos > 0.35 && pos < 0.60,
+            "Expected ~0.45s from audio onset, got {pos}"
+        );
 
         // Pause freezes cleanly
         let t4 = t0 + Duration::from_millis(2250);

@@ -38,6 +38,10 @@ android {
         jvmTarget = "17"
     }
 
+    packaging {
+        jniLibs.useLegacyPackaging = false
+    }
+
     sourceSets {
         getByName("main") {
             jniLibs.srcDirs("src/main/jniLibs")

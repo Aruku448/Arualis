@@ -344,10 +344,7 @@ mod linux_mpris {
         }
     }
 
-    fn read_player_info(
-        conn: &Connection,
-        bus_name: &str,
-    ) -> Option<(MprisTrackInfo, bool)> {
+    fn read_player_info(conn: &Connection, bus_name: &str) -> Option<(MprisTrackInfo, bool)> {
         let proxy = Proxy::new(
             conn,
             bus_name,
@@ -440,7 +437,7 @@ mod windows_smtc {
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
     };
     use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     /// Seconds between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
     const FILETIME_UNIX_DIFF_SECS: i64 = 11_644_473_600;
@@ -629,8 +626,13 @@ mod windows_smtc {
             };
             let mut fallback = None;
             for i in 0..sessions.Size().unwrap_or(0) {
-                let Ok(session) = sessions.GetAt(i) else { continue };
-                let status = session.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).ok();
+                let Ok(session) = sessions.GetAt(i) else {
+                    continue;
+                };
+                let status = session
+                    .GetPlaybackInfo()
+                    .and_then(|p| p.PlaybackStatus())
+                    .ok();
                 if status == Some(Status::Playing) {
                     return Some(session);
                 }
@@ -649,7 +651,7 @@ mod windows_smtc {
 
     fn raise_win32_process_window(target_exe: &str) {
         use std::collections::HashSet;
-        use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+        use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
         use windows::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
@@ -682,8 +684,8 @@ mod windows_smtc {
                         .iter()
                         .position(|&c| c == 0)
                         .unwrap_or(entry.szExeFile.len());
-                    let name = String::from_utf16_lossy(&entry.szExeFile[..end])
-                        .to_ascii_lowercase();
+                    let name =
+                        String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
                     if name == target_lower || name == target_with_exe {
                         pids.insert(entry.th32ProcessID);
                     }

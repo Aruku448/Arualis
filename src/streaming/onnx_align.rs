@@ -7,16 +7,17 @@ use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-#[cfg(target_os = "linux")]
-use ort::ep::ROCm;
+use ort::environment::Environment;
 #[cfg(target_os = "windows")]
 use ort::ep::DirectML;
+#[cfg(target_os = "linux")]
+use ort::ep::ROCm;
 use ort::ep::{CPU, CUDA};
-use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 
 use super::lyrics::{LyricWord, SyncedLyrics};
+use crate::audio::decoder::{DecodedTrack, PcmReader};
 
 const TARGET_SR: usize = 16_000;
 const WIN_LEN: usize = 400; // 25 ms @ 16 kHz
@@ -31,7 +32,8 @@ const MAX_RECORD_SECS: usize = 600; // cap streaming self-learning buffer at 10 
 /// Timestamp-aligned 16 kHz M/S center-boosted streaming audio buffer for "learn-while-listening":
 /// PipeWire loopback writes live audio at the exact MPRIS playback position; when the track ends
 /// or switches, any LRC-only track is aligned offline with SenseVoice-Small CTC and cached to disk
-/// so all future plays hit the cache in 0 ms!
+/// so subsequent plays can reuse the cached alignment.
+#[derive(Default)]
 pub struct StreamAudioRecorder {
     pub cache_key: String,
     pub track_title: String,
@@ -39,19 +41,6 @@ pub struct StreamAudioRecorder {
     pub covered_secs: Vec<bool>,
     write_pos_samples: usize,
     is_playing: bool,
-}
-
-impl Default for StreamAudioRecorder {
-    fn default() -> Self {
-        Self {
-            cache_key: String::new(),
-            track_title: String::new(),
-            pcm_16k: Vec::new(),
-            covered_secs: Vec::new(),
-            write_pos_samples: 0,
-            is_playing: false,
-        }
-    }
 }
 
 impl StreamAudioRecorder {
@@ -129,7 +118,7 @@ struct OnnxModelState {
     prompt_frames: usize,
 }
 
-static MODEL_CACHE: OnceLock<Mutex<Option<OnnxModelState>>> = OnceLock::new();
+static MODEL_CACHE: OnceLock<Option<Mutex<OnnxModelState>>> = OnceLock::new();
 static ORT_ENV: OnceLock<Option<Environment>> = OnceLock::new();
 
 /// Default model directory:
@@ -155,7 +144,11 @@ pub fn default_model_dir() -> Option<PathBuf> {
         let local = std::env::var("LOCALAPPDATA")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("APPDATA").ok().filter(|s| !s.trim().is_empty()))?;
+            .or_else(|| {
+                std::env::var("APPDATA")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })?;
         return Some(
             PathBuf::from(local)
                 .join("arualis")
@@ -176,7 +169,11 @@ fn cache_path_for(cache_key: &str) -> Option<PathBuf> {
         let base = std::env::var("LOCALAPPDATA")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("APPDATA").ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("APPDATA")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .map(PathBuf::from)?;
         return Some(
             base.join("arualis")
@@ -190,8 +187,15 @@ fn cache_path_for(cache_key: &str) -> Option<PathBuf> {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".cache")))?;
-        Some(base.join("arualis/aligned").join(format!("{cache_key}.json")))
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".cache"))
+            })?;
+        Some(
+            base.join("arualis/aligned")
+                .join(format!("{cache_key}.json")),
+        )
     }
 }
 
@@ -260,7 +264,11 @@ fn get_ort_env() -> Option<&'static Environment> {
                 }
                 candidates.push(PathBuf::from("onnxruntime.dll"));
                 if let Ok(windir) = std::env::var("WINDIR") {
-                    candidates.push(PathBuf::from(windir).join("System32").join("onnxruntime.dll"));
+                    candidates.push(
+                        PathBuf::from(windir)
+                            .join("System32")
+                            .join("onnxruntime.dll"),
+                    );
                 }
             }
             #[cfg(not(target_os = "windows"))]
@@ -286,7 +294,9 @@ fn get_ort_env() -> Option<&'static Environment> {
             match ort::init().with_execution_providers(eps).build() {
                 Ok(env) => Some(env),
                 Err(e) => {
-                    log::warn!("ONNX Runtime init failed ({e}); using Lite HPSS+Viterbi aligner.");
+                    log::warn!(
+                        "ONNX Runtime init failed ({e}); using Lite Prismaton bridge aligner."
+                    );
                     None
                 }
             }
@@ -294,24 +304,19 @@ fn get_ort_env() -> Option<&'static Environment> {
         .as_ref()
 }
 
-fn load_model_once() -> Result<&'static Mutex<Option<OnnxModelState>>, String> {
-    let lock = MODEL_CACHE.get_or_init(|| {
-        let Some(env) = get_ort_env() else {
-            return Mutex::new(None);
-        };
-        let Some(dir) = default_model_dir() else {
-            return Mutex::new(None);
-        };
+fn load_model_once() -> Option<&'static Mutex<OnnxModelState>> {
+    MODEL_CACHE.get_or_init(|| {
+        let dir = default_model_dir()?;
         let model_path = if dir.join("model.int8.onnx").is_file() {
             dir.join("model.int8.onnx")
         } else if dir.join("model.onnx").is_file() {
             dir.join("model.onnx")
         } else {
             log::info!(
-                "ONNX SenseVoice model not found in {} — falling back to Lite HPSS+Viterbi aligner.",
+                "ONNX SenseVoice model not found in {} — falling back to Lite Prismaton bridge aligner.",
                 dir.display()
             );
-            return Mutex::new(None);
+            return None;
         };
         let tokens_path = dir.join("tokens.txt");
         if !tokens_path.is_file() {
@@ -319,14 +324,15 @@ fn load_model_once() -> Result<&'static Mutex<Option<OnnxModelState>>, String> {
                 "Missing tokens.txt in {} — falling back to Lite aligner.",
                 dir.display()
             );
-            return Mutex::new(None);
+            return None;
         }
 
         let token_to_id = parse_tokens_txt(&tokens_path).unwrap_or_default();
         if token_to_id.is_empty() {
-            return Mutex::new(None);
+            return None;
         }
 
+        let env = get_ort_env()?;
         let session = (|| -> ort::Result<Session> {
             let builder = Session::builder(env)?;
             let mut builder = builder.with_intra_threads(4)?;
@@ -342,7 +348,7 @@ fn load_model_once() -> Result<&'static Mutex<Option<OnnxModelState>>, String> {
                     token_to_id.len(),
                     !neg_mean.is_empty()
                 );
-                Mutex::new(Some(OnnxModelState {
+                Some(Mutex::new(OnnxModelState {
                     session: sess,
                     token_to_id,
                     neg_mean,
@@ -352,26 +358,29 @@ fn load_model_once() -> Result<&'static Mutex<Option<OnnxModelState>>, String> {
             }
             Err(e) => {
                 log::warn!("Failed to initialize ONNX Runtime session ({e}); falling back to Lite aligner.");
-                Mutex::new(None)
+                None
             }
         }
-    });
-    Ok(lock)
+    }).as_ref()
 }
 
-/// Attempt ONNX CTC Forced Alignment on `lyrics` using `SenseVoice-Small` (INT8).
-/// Returns `Ok(true)` if ONNX model was available and refined word timings,
-/// or `Ok(false)` if the model isn't installed yet (caller falls back cleanly to Lite HPSS+Viterbi).
-pub fn try_align_local_lyrics_onnx(
+pub(super) fn local_model_available() -> bool {
+    load_model_once().is_some()
+}
+
+enum Input<'a> {
+    Recorded(&'a [f32]),
+    File(&'a mut LocalWindows),
+}
+
+pub(super) fn align_local(
     lyrics: &mut SyncedLyrics,
-    samples: &[[f32; 2]],
-    sample_rate: u32,
+    track: &DecodedTrack,
+    frames: usize,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<bool, String> {
-    if lyrics.lines.is_empty() || samples.len() < 4096 || sample_rate < 8_000 {
-        return Ok(false);
-    }
-    let mono_16k = resample_center_boosted_16k(samples, sample_rate);
-    align_mono_16k_with_onnx(lyrics, &mono_16k, None)
+    let mut file = LocalWindows::new(track, frames)?;
+    align_mono_16k_with_onnx(lyrics, Input::File(&mut file), None, cancel)
 }
 
 /// Align a previously recorded 16 kHz streaming track buffer (only lines fully covered in
@@ -384,17 +393,21 @@ pub fn try_align_stream_16k_onnx(
     if lyrics.lines.is_empty() || mono_16k.len() < TARGET_SR * 10 {
         return Ok(false);
     }
-    align_mono_16k_with_onnx(lyrics, mono_16k, Some(covered_secs))
+    align_mono_16k_with_onnx(
+        lyrics,
+        Input::Recorded(mono_16k),
+        Some(covered_secs),
+        &|| false,
+    )
 }
 
 fn align_mono_16k_with_onnx(
     lyrics: &mut SyncedLyrics,
-    mono_16k: &[f32],
+    mut input: Input<'_>,
     covered_secs: Option<&[bool]>,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<bool, String> {
-    let lock = load_model_once()?;
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(state) = guard.as_mut() else {
+    let Some(lock) = load_model_once() else {
         return Ok(false);
     };
 
@@ -405,15 +418,22 @@ fn align_mono_16k_with_onnx(
 
     let mut aligned_count = 0usize;
     let total_lines = lyrics.lines.len();
+    let mono_len = match &input {
+        Input::Recorded(pcm) => pcm.len(),
+        Input::File(file) => file.mono_len,
+    };
 
     // Align each LRC-only line inside its padded window `[start - 0.30s, end + 0.30s]`
     // so SenseVoice sees full acoustic context without ever exceeding 30s attention windows!
     for line in &mut lyrics.lines {
+        if cancel() {
+            return Ok(false);
+        }
         if !line.words.is_empty() {
             continue;
         }
         let dur = line.end_sec - line.time_sec;
-        if dur < 0.45 || dur > 26.0 || line.text.trim().is_empty() {
+        if !(0.45..=26.0).contains(&dur) || line.text.trim().is_empty() {
             continue;
         }
         if let Some(cov) = covered_secs {
@@ -425,15 +445,24 @@ fn align_mono_16k_with_onnx(
         }
 
         let win_start = (line.time_sec - 0.30).max(0.0);
-        let win_end = (line.end_sec + 0.30).min(mono_16k.len() as f64 / TARGET_SR as f64);
+        let win_end = (line.end_sec + 0.30).min(mono_len as f64 / TARGET_SR as f64);
         let s0 = (win_start * TARGET_SR as f64) as usize;
-        let s1 = ((win_end * TARGET_SR as f64) as usize).min(mono_16k.len());
-        if s1 <= s0 + WIN_LEN * 2 {
+        let s1 = ((win_end * TARGET_SR as f64) as usize).min(mono_len);
+        if s1 <= s0.saturating_add(WIN_LEN * 2) {
             continue;
         }
+        let pcm = match &mut input {
+            Input::Recorded(pcm) => &pcm[s0..s1],
+            Input::File(file) => file.window(s0, s1, cancel)?,
+        };
 
-        let (lfr_data, t_lfr) =
-            extract_lfr_fbank(&mono_16k[s0..s1], &mel_fb, &state.neg_mean, &state.inv_stddev);
+        // Share the session with streaming alignment one line at a time.
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let state = &mut *guard;
+        if cancel() {
+            return Ok(false);
+        }
+        let (lfr_data, t_lfr) = extract_lfr_fbank(pcm, &mel_fb, &state.neg_mean, &state.inv_stddev);
         if t_lfr < 3 {
             continue;
         }
@@ -478,6 +507,9 @@ fn align_mono_16k_with_onnx(
             }
         };
 
+        if cancel() {
+            return Ok(false);
+        }
         let Ok((shape, logits)) = outputs[0].try_extract_tensor::<f32>() else {
             continue;
         };
@@ -766,10 +798,7 @@ fn lookup_subword_ids(word: &str, vocab: &HashMap<String, usize>) -> Vec<usize> 
     ids
 }
 
-fn tokenize_line_for_ctc(
-    text: &str,
-    vocab: &HashMap<String, usize>,
-) -> Vec<(String, Vec<usize>)> {
+fn tokenize_line_for_ctc(text: &str, vocab: &HashMap<String, usize>) -> Vec<(String, Vec<usize>)> {
     let mut out = Vec::new();
     let mut latin = String::new();
     let flush_latin = |buf: &mut String, out: &mut Vec<(String, Vec<usize>)>| {
@@ -797,22 +826,75 @@ fn tokenize_line_for_ctc(
     out
 }
 
-/// Resample stereo PCM to 16 kHz mono with gentle M/S center-vocal boost (`M - 0.35*|S|`).
-fn resample_center_boosted_16k(samples: &[[f32; 2]], sample_rate: u32) -> Vec<f32> {
-    let ratio = sample_rate as f64 / TARGET_SR as f64;
-    let out_len = (samples.len() as f64 / ratio).floor() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let idx = (pos as usize).min(samples.len().saturating_sub(1));
-        let [l, r] = samples[idx];
-        let m = 0.5 * (l + r);
-        let s = 0.5 * (l - r);
-        // Preserve full center vocal while gently attenuating anti-phase stereo accompaniment
-        let boosted = m * (m.abs() / (m.abs() + 0.6 * s.abs() + 1e-5));
-        out.push(boosted);
+/// One native-rate chunk and at most one padded lyric window (26.6 s).
+/// Both cursors are absolute so rounding is identical to whole-file sampling.
+struct LocalWindows {
+    reader: PcmReader,
+    chunk: Vec<[f32; 2]>,
+    chunk_start: usize,
+    filled: usize,
+    ratio: f64,
+    mono_len: usize,
+    mono_start: usize,
+    mono: Vec<f32>,
+}
+
+impl LocalWindows {
+    fn new(track: &DecodedTrack, frames: usize) -> Result<Self, String> {
+        let ratio = track.sample_rate as f64 / TARGET_SR as f64;
+        Ok(Self {
+            reader: PcmReader::reopen(track)?,
+            chunk: vec![[0.; 2]; 8192],
+            chunk_start: 0,
+            filled: 0,
+            ratio,
+            mono_len: (frames as f64 / ratio) as usize,
+            mono_start: 0,
+            mono: Vec::new(),
+        })
     }
-    out
+
+    fn window(
+        &mut self,
+        start: usize,
+        end: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<&[f32], String> {
+        let cached_end = self.mono_start + self.mono.len();
+        if start >= self.mono_start && end <= cached_end {
+            return Ok(&self.mono[start - self.mono_start..end - self.mono_start]);
+        }
+        if (self.mono_start..cached_end).contains(&start) {
+            self.mono.drain(..start - self.mono_start);
+        } else {
+            self.mono.clear();
+        }
+        self.mono_start = start;
+        self.mono.reserve_exact(end - start - self.mono.len());
+        for i in start + self.mono.len()..end {
+            let pos = (i as f64 * self.ratio) as usize;
+            // Only seek for out-of-order lyrics. Some AAC streams implement a
+            // seek by reopening and decoding the entire prefix from frame zero.
+            if pos < self.chunk_start {
+                self.reader.seek(pos, cancel)?;
+                self.chunk_start = pos;
+                self.filled = 0;
+            }
+            while pos >= self.chunk_start + self.filled {
+                self.chunk_start += self.filled;
+                self.filled = self.reader.read(&mut self.chunk, cancel)?;
+                if self.filled == 0 {
+                    return Err("Unexpected EOF while reading lyric window".into());
+                }
+            }
+            let [l, r] = self.chunk[pos - self.chunk_start];
+            let m = 0.5 * (l + r);
+            let s = 0.5 * (l - r);
+            self.mono
+                .push(m * (m.abs() / (m.abs() + 0.6 * s.abs() + 1e-5)));
+        }
+        Ok(&self.mono)
+    }
 }
 
 fn build_mel_filterbank() -> Vec<Vec<(usize, f32)>> {
@@ -852,8 +934,8 @@ fn extract_lfr_fbank(
 ) -> (Vec<f32>, usize) {
     let num_frames = pcm.len().saturating_sub(WIN_LEN) / HOP_LEN + 1;
     let mut win = [0.0_f32; WIN_LEN];
-    for i in 0..WIN_LEN {
-        win[i] = 0.54 - 0.46 * (2.0 * PI * i as f32 / (WIN_LEN - 1) as f32).cos();
+    for (i, value) in win.iter_mut().enumerate() {
+        *value = 0.54 - 0.46 * (2.0 * PI * i as f32 / (WIN_LEN - 1) as f32).cos();
     }
 
     let mut fbank = vec![0.0_f32; num_frames * NUM_MELS];
@@ -869,7 +951,11 @@ fn extract_lfr_fbank(
         // lands right on the model's trained CMVN distribution (`+8 .. +16`)!
         for j in 0..WIN_LEN {
             let s = pcm[base + j] * 32768.0;
-            let prev = if j > 0 { pcm[base + j - 1] * 32768.0 } else { s };
+            let prev = if j > 0 {
+                pcm[base + j - 1] * 32768.0
+            } else {
+                s
+            };
             // Pre-emphasis (0.97) matching Kaldi Fbank
             re[j] = (s - 0.97 * prev) * win[j];
         }
@@ -890,7 +976,7 @@ fn extract_lfr_fbank(
     }
 
     // LFR stacking (m=7, n=6)
-    let t_lfr = (num_frames + LFR_N - 1) / LFR_N;
+    let t_lfr = num_frames.div_ceil(LFR_N);
     let left_pad = (LFR_M - 1) / 2;
     let mut lfr = vec![0.0_f32; t_lfr * LFR_DIM];
     let apply_cmvn = neg_mean.len() == LFR_DIM && inv_stddev.len() == LFR_DIM;
@@ -984,6 +1070,45 @@ mod tests {
         assert_eq!(spans, vec![(2, 3), (5, 5), (7, 8)]);
     }
 
+    fn reference_mono(frames: usize, sr: u32) -> Vec<f32> {
+        let ratio = sr as f64 / TARGET_SR as f64;
+        (0..(frames as f64 / ratio) as usize)
+            .map(|i| {
+                let [l, r] = crate::audio::test_pcm::Wav::sample((i as f64 * ratio) as usize);
+                let m = 0.5 * (l + r);
+                let s = 0.5 * (l - r);
+                m * (m.abs() / (m.abs() + 0.6 * s.abs() + 1e-5))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn file_windows_match_full_mono_for_overlaps_gaps_rewinds_and_eof() {
+        for sr in [8_000, 44_100, 96_000] {
+            let frames = sr * 9 + 317;
+            let wav = crate::audio::test_pcm::Wav::new(sr, frames);
+            let track = PcmReader::open(&wav.path).unwrap().track;
+            let expected = reference_mono(frames as usize, sr);
+            let mut file = LocalWindows::new(&track, frames as usize).unwrap();
+            assert_eq!(file.mono_len, expected.len());
+            for (start, end) in [
+                (0, 23_017),
+                (2_781, 20_019),
+                (16_321, 30_317),
+                (125_191, expected.len()),
+                (317, 18_549),
+                (18_549, 33_897),
+            ] {
+                assert_eq!(
+                    file.window(start, end, &|| false).unwrap(),
+                    &expected[start..end]
+                );
+                assert!(file.mono.len() <= 23_017);
+            }
+            assert!(file.window(126_000, 140_000, &|| true).is_err());
+        }
+    }
+
     #[test]
     fn test_real_sensevoice_model_end_to_end_if_installed() {
         let Some(dir) = default_model_dir() else {
@@ -992,14 +1117,32 @@ mod tests {
         if !dir.join("model.int8.onnx").is_file() {
             return;
         }
-        let sr = 16_000u32;
-        let pcm = vec![[0.05_f32, 0.05_f32]; (sr * 3) as usize];
+        let sr = 44_100;
+        let wav = crate::audio::test_pcm::Wav::new(sr, sr * 3);
+        let track = PcmReader::open(&wav.path).unwrap().track;
         let mut lrc = crate::streaming::lyrics::parse_lrc("[00:00.20]你好世界\n[00:02.50]\n");
         let t0 = std::time::Instant::now();
-        let ok = try_align_local_lyrics_onnx(&mut lrc, &pcm, sr).expect("ONNX run should not error");
+        let mut reference = lrc.clone();
+        let ok = align_local(&mut lrc, &track, track.len(), &|| false)
+            .expect("ONNX run should not error");
+        let mono = reference_mono(track.len(), sr);
+        assert!(
+            align_mono_16k_with_onnx(&mut reference, Input::Recorded(&mono), None, &|| false)
+                .unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&lrc).unwrap(),
+            serde_json::to_string(&reference).unwrap()
+        );
         let ms = t0.elapsed().as_millis();
-        println!("Real SenseVoice INT8 end-to-end: ok={ok}, elapsed={ms} ms, words={:?}", lrc.lines[0].words);
-        assert!(ok, "Expected real SenseVoice model to align at least 1 line");
+        println!(
+            "Real SenseVoice INT8 end-to-end: ok={ok}, elapsed={ms} ms, words={:?}",
+            lrc.lines[0].words
+        );
+        assert!(
+            ok,
+            "Expected real SenseVoice model to align at least 1 line"
+        );
         assert_eq!(lrc.lines[0].words.len(), 4);
     }
 }

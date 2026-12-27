@@ -118,8 +118,16 @@ pub fn internal_data_dir() -> Option<PathBuf> {
 }
 
 pub fn drain_picked_files() -> Vec<PathBuf> {
-    let mut guard = picked_files_queue().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = picked_files_queue()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     guard.drain(..).collect()
+}
+
+static MEDIA_WAKER: Mutex<Option<winit::event_loop::EventLoopProxy<()>>> = Mutex::new(None);
+
+pub fn set_media_waker(proxy: Option<winit::event_loop::EventLoopProxy<()>>) {
+    *MEDIA_WAKER.lock().unwrap_or_else(|e| e.into_inner()) = proxy;
 }
 
 fn local_media_actions_queue() -> &'static Mutex<VecDeque<String>> {
@@ -134,7 +142,8 @@ pub fn drain_local_media_actions() -> Vec<String> {
 }
 
 pub fn sync_local_playback_notification(active: bool, playing: bool, title: &str, artist: &str) {
-    let slot = LAST_LOCAL_NOTIF.get_or_init(|| Mutex::new((false, false, String::new(), String::new())));
+    let slot =
+        LAST_LOCAL_NOTIF.get_or_init(|| Mutex::new((false, false, String::new(), String::new())));
     let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
     if last.0 == active && last.1 == playing && last.2 == title && last.3 == artist {
         return;
@@ -180,7 +189,9 @@ pub fn poll_media_session() -> Option<MprisTrackInfo> {
     // instead of thinking playback stalled at the anchor timestamp.
     let now = Instant::now();
     if info.is_playing {
-        let elapsed = now.saturating_duration_since(info.captured_at).as_secs_f64();
+        let elapsed = now
+            .saturating_duration_since(info.captured_at)
+            .as_secs_f64();
         let mut live_pos = info.position_sec + elapsed * info.playback_rate;
         if info.length_sec > 0.0 {
             live_pos = live_pos.clamp(0.0, info.length_sec);
@@ -261,10 +272,9 @@ pub fn pop_loopback_pcm(out: &mut Vec<f32>, max_samples: usize, timeout: Duratio
     let q = pcm_queue();
     let mut guard = q.buf.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_empty() {
-        let (g, _) = q
-            .cv
-            .wait_timeout(guard, timeout)
-            .unwrap_or_else(|e| e.into_inner());
+        let (g, _) =
+            q.cv.wait_timeout(guard, timeout)
+                .unwrap_or_else(|e| e.into_inner());
         guard = g;
     }
     let take = guard.len().min(max_samples);
@@ -415,7 +425,9 @@ pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnFilesPicked<'lo
     let Ok(len) = env.get_array_length(&paths) else {
         return;
     };
-    let mut guard = picked_files_queue().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = picked_files_queue()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for i in 0..len {
         if let Ok(elem) = env.get_object_array_element(&paths, i) {
             let jstr = JString::from(elem);
@@ -510,7 +522,9 @@ pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnMediaSessionUpd
         captured_at: Instant::now(),
     };
 
-    let mut slot = media_session_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = media_session_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *slot = Some(info);
 }
 
@@ -519,7 +533,9 @@ pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnMediaSessionCle
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) {
-    let mut slot = media_session_slot().lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = media_session_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     *slot = None;
 }
 
@@ -567,7 +583,9 @@ pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnAudioDeviceChan
 ) {
     let key = jstring_to_rust(&mut env, device_key);
     if !key.is_empty() {
-        let mut slot = audio_device_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = audio_device_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *slot = key;
     }
 }
@@ -599,6 +617,14 @@ pub extern "system" fn Java_com_arualis_app_NativeBridge_nativeOnLocalMediaActio
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.push_back(act);
+        drop(guard);
+        if let Some(proxy) = MEDIA_WAKER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = proxy.send_event(());
+        }
     }
 }
 

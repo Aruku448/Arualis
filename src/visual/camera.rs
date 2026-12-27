@@ -720,16 +720,14 @@ impl CameraDirector {
             let energy_ratio = self.short_energy / self.long_energy.max(0.12);
             let slope = self.mid_energy - self.long_energy;
             let bpm_norm = ((bpm - 80.0) / 80.0).clamp(0.0, 1.0);
-            let target_mood = (self.mid_energy * 0.65 + bpm_norm * 0.25 + slope.max(0.0) * 0.4)
-                .clamp(0.0, 1.0);
+            let target_mood =
+                (self.mid_energy * 0.65 + bpm_norm * 0.25 + slope.max(0.0) * 0.4).clamp(0.0, 1.0);
             self.mood_intensity += (target_mood - self.mood_intensity) * (1.0 - (-dt / 2.5).exp());
 
             self.emotion_hold_sec += dt;
             let desired_emo = if self.mid_energy < 0.26 && self.short_energy < 0.34 {
                 SongEmotion::Calm
-            } else if self.mid_energy >= 0.54
-                || (energy_ratio > 1.48 && self.short_energy > 0.44)
-            {
+            } else if self.mid_energy >= 0.54 || (energy_ratio > 1.48 && self.short_energy > 0.44) {
                 SongEmotion::Climax
             } else if slope > 0.065 && self.mid_energy >= 0.30 {
                 SongEmotion::BuildUp
@@ -737,7 +735,11 @@ impl CameraDirector {
                 SongEmotion::Verse
             };
 
-            let min_emo_hold = if desired_emo == SongEmotion::Climax { 1.8 } else { 3.5 };
+            let min_emo_hold = if desired_emo == SongEmotion::Climax {
+                1.8
+            } else {
+                3.5
+            };
             if desired_emo != self.emotion && self.emotion_hold_sec >= min_emo_hold {
                 let prev_emo = self.emotion;
                 self.emotion = desired_emo;
@@ -814,12 +816,10 @@ impl CameraDirector {
                 }
             };
 
-            let climax_cut = !is_long_take
-                && emotion_shifted_to_climax
-                && self.shot_elapsed >= 4.8 * p_scale;
-            let calm_exhale_cut = !is_long_take
-                && emotion_shifted_to_calm
-                && self.shot_elapsed >= 6.0 * p_scale;
+            let climax_cut =
+                !is_long_take && emotion_shifted_to_climax && self.shot_elapsed >= 4.8 * p_scale;
+            let calm_exhale_cut =
+                !is_long_take && emotion_shifted_to_calm && self.shot_elapsed >= 6.0 * p_scale;
             let stanza_entry_cut = !is_long_take
                 && lyric_changed
                 && lyric_gap >= 4.5
@@ -833,7 +833,9 @@ impl CameraDirector {
                 && beat_strength > 0.26
                 && self.shot_elapsed >= self.shot_duration;
             let max_cap_cut = self.shot_elapsed >= self.shot_duration * 1.45
-                && (lyric_changed || beat_triggered || self.shot_elapsed >= self.shot_duration * 1.75);
+                && (lyric_changed
+                    || beat_triggered
+                    || self.shot_elapsed >= self.shot_duration * 1.75);
 
             let hold_buildup = self.emotion == SongEmotion::BuildUp
                 && !climax_cut
@@ -847,7 +849,8 @@ impl CameraDirector {
                 && (climax_cut
                     || calm_exhale_cut
                     || stanza_entry_cut
-                    || (!hold_buildup && (lyric_couplet_cut || instrumental_beat_cut || max_cap_cut)))
+                    || (!hold_buildup
+                        && (lyric_couplet_cut || instrumental_beat_cut || max_cap_cut)))
             {
                 let next = self.choose_next_shot(self.emotion, climax_cut, track_progress);
                 self.begin_shot(next, pace);
@@ -892,7 +895,7 @@ impl CameraDirector {
                 let p1 = Vec3::new(11.0 * flip + px * 0.15, 6.2, 23.0);
                 let pos = p0.lerp(p1, u) + Vec3::new(0.0, breath_y * 0.7, 0.0);
                 let target = Vec3::new(px * 0.28, py * 0.36 + 1.6, z_horizon);
-                (pos, target, 63.0 - 5.0 * u, -1.0 * flip)
+                (pos, target, 63.0 - 5.0 * u, -flip)
             }
             ShotKind::PoeticHorizonDrift => {
                 // Ultra-serene level horizontal glide tailored for poetic/pastel covers & Calm intros
@@ -996,16 +999,13 @@ impl CameraDirector {
             ShotKind::OneTakeJetFlyover => {
                 let pos = if p < 0.38 {
                     let s = smootherstep(p / 0.38);
-                    Vec3::new(-10.0 * flip, 13.5, 29.0)
-                        .lerp(Vec3::new(-2.0 * flip, 3.6, 20.5), s)
+                    Vec3::new(-10.0 * flip, 13.5, 29.0).lerp(Vec3::new(-2.0 * flip, 3.6, 20.5), s)
                 } else if p < 0.72 {
                     let s = smootherstep((p - 0.38) / 0.34);
-                    Vec3::new(-2.0 * flip, 3.6, 20.5)
-                        .lerp(Vec3::new(8.5 * flip, 4.0, 10.5), s)
+                    Vec3::new(-2.0 * flip, 3.6, 20.5).lerp(Vec3::new(8.5 * flip, 4.0, 10.5), s)
                 } else {
                     let s = smootherstep((p - 0.72) / 0.28);
-                    Vec3::new(8.5 * flip, 4.0, 10.5)
-                        .lerp(Vec3::new(16.0 * flip, 10.4, 7.0), s)
+                    Vec3::new(8.5 * flip, 4.0, 10.5).lerp(Vec3::new(16.0 * flip, 10.4, 7.0), s)
                 } + Vec3::new(px * 0.18, breath_y * 0.7, 0.0);
 
                 let fov = if p < 0.65 {

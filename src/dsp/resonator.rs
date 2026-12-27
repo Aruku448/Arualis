@@ -93,7 +93,7 @@ impl CurveMode {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrismatonConfig {
-    /// Single float parameter from `PrismatonVisualizerFXParams` (default: 12.0 dB).
+    /// Level offset in dB, applied before the display transfer curve.
     pub offset_db: f32,
     /// Constant-Q quality factor controlling resonator bandwidth (`BW_i = f_i / Q`).
     pub q_factor: f32,
@@ -149,8 +149,6 @@ struct BandState {
     y2: f64,
     x1: f64,
     x2: f64,
-    z_re: f64,
-    z_im: f64,
     // Sliding 64-slot energy ring buffer
     ring: [f64; RING_SIZE],
     ring_idx: usize,
@@ -167,8 +165,6 @@ impl BandState {
             y2: 0.0,
             x1: 0.0,
             x2: 0.0,
-            z_re: 0.0,
-            z_im: 0.0,
             ring: [0.0; RING_SIZE],
             ring_idx: 0,
             ring_sum: 0.0,
@@ -182,8 +178,6 @@ impl BandState {
         self.y2 = 0.0;
         self.x1 = 0.0;
         self.x2 = 0.0;
-        self.z_re = 0.0;
-        self.z_im = 0.0;
         self.ring = [0.0; RING_SIZE];
         self.ring_idx = 0;
         self.ring_sum = 0.0;
@@ -191,23 +185,16 @@ impl BandState {
         self.slot_count = 0;
     }
 
-    #[inline(always)]
-    fn push_energy(&mut self, inst_energy: f64) {
-        self.slot_accum += inst_energy;
-        self.slot_count += 1;
-        if self.slot_count >= self.spec.slot_step {
-            let slot_mean = self.slot_accum / self.slot_count as f64;
-            self.slot_accum = 0.0;
-            self.slot_count = 0;
-
-            let oldest_idx = (self.ring_idx + RING_SIZE - self.spec.updates) & RING_MASK;
-            self.ring_sum += slot_mean - self.ring[oldest_idx];
-            if self.ring_sum < 0.0 {
-                self.ring_sum = 0.0;
-            }
-            self.ring[self.ring_idx] = slot_mean;
-            self.ring_idx = (self.ring_idx + 1) & RING_MASK;
+    fn finish_slot(&mut self, energy: f64) {
+        let mean = energy / self.slot_count as f64;
+        let oldest = (self.ring_idx + RING_SIZE - self.spec.updates) & RING_MASK;
+        self.ring_sum += mean - self.ring[oldest];
+        if self.ring_sum < 0.0 {
+            self.ring_sum = 0.0;
         }
+        self.ring[self.ring_idx] = mean;
+        self.ring_idx = (self.ring_idx + 1) & RING_MASK;
+        self.slot_count = 0;
     }
 
     #[inline]
@@ -243,6 +230,45 @@ pub fn active_band_count(sample_rate: f32, range_mode: BandRangeMode) -> usize {
     }
 }
 
+/// A causal measure of spectral motion, independent of the display frame rate.
+/// Compare C4..B5 against the closest available block about 40 ms ago.
+/// Common gain cancels in the cosine. This includes instruments as well as voice.
+const MOTION_BANDS: usize = 24;
+const MOTION_HISTORY: usize = 8;
+// Empirical prior for this lag and band range, not a speech threshold.
+const NEUTRAL_DISTANCE: f64 = 0.08;
+
+#[derive(Default)]
+struct SpectralMotion {
+    history: [[f32; MOTION_BANDS]; MOTION_HISTORY],
+    next: usize,
+    elapsed: f64,
+}
+
+impl SpectralMotion {
+    fn push(&mut self, shape: [f32; MOTION_BANDS], dt: f64) {
+        if dt <= 0.0 {
+            return;
+        }
+        let lag = (0.04 / dt).round().clamp(1.0, MOTION_HISTORY as f64) as usize;
+        let prev = &self.history[(self.next + MOTION_HISTORY - lag) % MOTION_HISTORY];
+        let (mut dot, mut aa, mut bb) = (0.0, 0.0, 0.0);
+        for (&a, &b) in shape.iter().zip(prev) {
+            dot += a * b;
+            aa += a * a;
+            bb += b * b;
+        }
+        // Silence or missing history supplies no evidence for a rate change.
+        let change = if aa > 1e-10 && bb > 1e-10 {
+            (1.0 - dot / (aa * bb).sqrt()).clamp(0.0, 1.0) as f64
+        } else {
+            NEUTRAL_DISTANCE
+        };
+        self.elapsed += dt * change / NEUTRAL_DISTANCE;
+        self.history[self.next] = shape;
+        self.next = (self.next + 1) % MOTION_HISTORY;
+    }
+}
 /// Faithful, sample-rate-universal Rust implementation of `PrismatonVisualizer` DSP.
 /// Supports arbitrary sample rates (44.1 kHz, 48 kHz, 96 kHz, 192 kHz, 384 kHz, 768 kHz+).
 pub struct PrismatonDsp {
@@ -252,29 +278,23 @@ pub struct PrismatonDsp {
     bands: Vec<BandState>,
     output: [f32; MAX_BANDS],
     output_db: [f32; MAX_BANDS],
+    motion: SpectralMotion,
 }
 
 impl PrismatonDsp {
     pub fn new(sample_rate: f32, config: PrismatonConfig) -> Self {
-        let active_bands = active_band_count(sample_rate, config.range_mode);
-        let bands = (0..active_bands)
-            .map(|i| {
-                BandState::new(compute_band_spec(
-                    i,
-                    sample_rate,
-                    config.q_factor,
-                    config.topology,
-                ))
-            })
-            .collect();
-        Self {
+        let mut dsp = Self {
             sample_rate,
-            active_bands,
+            active_bands: 0,
             config,
-            bands,
+            // Keep a fixed allocation across range and sample-rate switches.
+            bands: Vec::with_capacity(MAX_BANDS),
             output: [0.0; MAX_BANDS],
             output_db: [-120.0; MAX_BANDS],
-        }
+            motion: SpectralMotion::default(),
+        };
+        dsp.rebuild_bands();
+        dsp
     }
 
     pub fn active_bands(&self) -> usize {
@@ -299,6 +319,7 @@ impl PrismatonDsp {
         if range_changed {
             self.rebuild_bands();
         } else if coeff_changed {
+            self.motion = SpectralMotion::default();
             for (i, band) in self.bands.iter_mut().enumerate() {
                 band.spec =
                     compute_band_spec(i, self.sample_rate, new_cfg.q_factor, new_cfg.topology);
@@ -306,26 +327,24 @@ impl PrismatonDsp {
                 band.y2 = 0.0;
                 band.x1 = 0.0;
                 band.x2 = 0.0;
-                band.z_re = 0.0;
-                band.z_im = 0.0;
             }
         }
     }
 
     fn rebuild_bands(&mut self) {
         self.active_bands = active_band_count(self.sample_rate, self.config.range_mode);
-        self.bands = (0..self.active_bands)
-            .map(|i| {
-                BandState::new(compute_band_spec(
-                    i,
-                    self.sample_rate,
-                    self.config.q_factor,
-                    self.config.topology,
-                ))
-            })
-            .collect();
+        self.bands.clear();
+        self.bands.extend((0..self.active_bands).map(|i| {
+            BandState::new(compute_band_spec(
+                i,
+                self.sample_rate,
+                self.config.q_factor,
+                self.config.topology,
+            ))
+        }));
         self.output = [0.0; MAX_BANDS];
         self.output_db = [-120.0; MAX_BANDS];
+        self.motion = SpectralMotion::default();
     }
 
     pub fn reset(&mut self) {
@@ -334,59 +353,43 @@ impl PrismatonDsp {
         }
         self.output = [0.0; MAX_BANDS];
         self.output_db = [-120.0; MAX_BANDS];
+        self.motion = SpectralMotion::default();
     }
 
     /// Process a mono buffer at `self.sample_rate` (48 / 96 / 192 / 384 kHz+).
     pub fn process_mono(&mut self, mono: &[f32]) -> &[f32; MAX_BANDS] {
+        self.accumulate_mono(mono);
+        self.finish_block(mono.len());
+        &self.output
+    }
+
+    /// Filter a partial block without advancing the spectral motion clock.
+    pub fn accumulate_mono(&mut self, mono: &[f32]) {
+        if mono.is_empty() {
+            return;
+        }
         let topology = self.config.topology;
+        // Fixed-size groups let LLVM vectorize the recurrences without
+        // requiring a particular SIMD instruction set.
+        let (groups, tail) = self.bands.as_chunks_mut::<8>();
+        for group in groups {
+            filter_bands(group, mono, topology);
+        }
+        for band in tail {
+            filter_bands(std::array::from_mut(band), mono, topology);
+        }
+    }
+
+    /// Publish one spectrum after all slices of this analysis block have arrived.
+    pub fn finish_block(&mut self, frames: usize) {
         let offset_db = self.config.offset_db;
         let curve_mode = self.config.curve_mode;
-
-        for (idx, band) in self.bands.iter_mut().enumerate() {
-            let c0 = band.spec.c0;
-            let c1 = band.spec.c1;
-            let c2 = band.spec.c2;
-
-            match topology {
-                FilterTopology::Ac8TwoPole => {
-                    // Exact `PrismatonVisualizer.dll` symplectic damped harmonic oscillator
-                    // (y1 = displacement y, y2 = velocity v)
-                    for &s in mono {
-                        let x = if s.is_finite() { s as f64 } else { 0.0 };
-                        let y_cur = c2 * x + c1 * band.y1;
-                        band.push_energy(y_cur * y_cur);
-                        let v_next = c1 * band.y2 + c0 * y_cur;
-                        band.y2 = v_next;
-                        band.y1 = y_cur + v_next;
-                    }
-                }
-                FilterTopology::BiquadConstantPeak => {
-                    for &s in mono {
-                        let x = if s.is_finite() { s as f64 } else { 0.0 };
-                        let y = c2 * (x - band.x2) + c0 * band.y1 - c1 * band.y2;
-                        band.x2 = band.x1;
-                        band.x1 = x;
-                        band.y2 = band.y1;
-                        band.y1 = y;
-                        band.push_energy(y * y);
-                    }
-                }
-                FilterTopology::ComplexAnalytic => {
-                    let r_cos = band.spec.r_cos;
-                    let r_sin = band.spec.r_sin;
-                    let g = band.spec.analytic_gain;
-                    for &s in mono {
-                        let x = s as f64;
-                        let next_re = g * x + r_cos * band.z_re - r_sin * band.z_im;
-                        let next_im = r_sin * band.z_re + r_cos * band.z_im;
-                        band.z_re = next_re;
-                        band.z_im = next_im;
-                        band.push_energy(2.0 * (next_re * next_re + next_im * next_im));
-                    }
-                }
-            }
-
+        let mut shape = [0.0; MOTION_BANDS];
+        for (idx, band) in self.bands.iter().enumerate() {
             let mean_e = band.mean_energy();
+            if (48..48 + MOTION_BANDS).contains(&idx) {
+                shape[idx - 48] = mean_e.max(0.0).sqrt() as f32;
+            }
             let db = if mean_e > 1e-12 {
                 10.0 * (mean_e as f32).log10()
             } else {
@@ -396,13 +399,18 @@ impl PrismatonDsp {
             self.output[idx] = map_db_to_spectrum(db, offset_db, curve_mode);
         }
 
-        // Zero unused tail bands beyond active_bands
-        for idx in self.active_bands..MAX_BANDS {
-            self.output[idx] = 0.0;
-            self.output_db[idx] = -120.0;
-        }
+        self.motion
+            .push(shape, frames as f64 / self.sample_rate as f64);
 
-        &self.output
+        // rebuild_bands clears every unused slot whenever the range changes.
+    }
+
+    pub fn reset_spectral_motion(&mut self) {
+        self.motion = SpectralMotion::default();
+    }
+
+    pub fn spectral_motion(&self) -> f64 {
+        self.motion.elapsed
     }
 
     pub fn spectrum(&self) -> &[f32; MAX_BANDS] {
@@ -411,6 +419,90 @@ impl PrismatonDsp {
 
     pub fn spectrum_db(&self) -> &[f32; MAX_BANDS] {
         &self.output_db
+    }
+}
+
+/// Each lane is a different frequency. Only independent bands run in parallel:
+/// the sample order and the f64 recurrence within a band are unchanged.
+fn filter_bands<const N: usize>(
+    bands: &mut [BandState; N],
+    mut input: &[f32],
+    topology: FilterTopology,
+) {
+    let c0 = bands.each_ref().map(|b| b.spec.c0);
+    let c1 = bands.each_ref().map(|b| b.spec.c1);
+    let c2 = bands.each_ref().map(|b| b.spec.c2);
+    let mut y1 = bands.each_ref().map(|b| b.y1);
+    let mut y2 = bands.each_ref().map(|b| b.y2);
+    let mut energy = bands.each_ref().map(|b| b.slot_accum);
+    // All biquads see the same input and reset their input history together.
+    let (mut x1, mut x2) = (bands[0].x1, bands[0].x2);
+
+    while !input.is_empty() {
+        // Integration windows have different, often non-divisible lengths.
+        // Stop at the first boundary so the inner loop has no ring bookkeeping.
+        let count = bands
+            .iter()
+            .fold(input.len(), |n, b| n.min(b.spec.slot_step - b.slot_count));
+        debug_assert!(count > 0);
+        let (samples, rest) = input.split_at(count);
+        input = rest;
+        match topology {
+            FilterTopology::Ac8TwoPole => {
+                for &s in samples {
+                    let x = if s.is_finite() { s as f64 } else { 0.0 };
+                    for i in 0..N {
+                        let y = c2[i] * x + c1[i] * y1[i];
+                        energy[i] += y * y;
+                        y2[i] = c1[i] * y2[i] + c0[i] * y;
+                        y1[i] = y + y2[i];
+                    }
+                }
+            }
+            FilterTopology::BiquadConstantPeak => {
+                for &s in samples {
+                    let x = if s.is_finite() { s as f64 } else { 0.0 };
+                    let dx = x - x2;
+                    x2 = x1;
+                    x1 = x;
+                    for i in 0..N {
+                        let y = c2[i] * dx + c0[i] * y1[i] - c1[i] * y2[i];
+                        y2[i] = y1[i];
+                        y1[i] = y;
+                        energy[i] += y * y;
+                    }
+                }
+            }
+            FilterTopology::ComplexAnalytic => {
+                let cos = bands.each_ref().map(|b| b.spec.r_cos);
+                let sin = bands.each_ref().map(|b| b.spec.r_sin);
+                let gain = bands.each_ref().map(|b| b.spec.analytic_gain);
+                // This topology uses the two state variables as real and imaginary parts.
+                for &s in samples {
+                    for i in 0..N {
+                        let re = gain[i] * f64::from(s) + cos[i] * y1[i] - sin[i] * y2[i];
+                        let im = sin[i] * y1[i] + cos[i] * y2[i];
+                        y1[i] = re;
+                        y2[i] = im;
+                        energy[i] += 2.0 * (re * re + im * im);
+                    }
+                }
+            }
+        }
+        for (i, band) in bands.iter_mut().enumerate() {
+            band.slot_count += count;
+            if band.slot_count == band.spec.slot_step {
+                band.finish_slot(energy[i]);
+                energy[i] = 0.;
+            }
+        }
+    }
+    for (i, band) in bands.iter_mut().enumerate() {
+        band.y1 = y1[i];
+        band.y2 = y2[i];
+        band.x1 = x1;
+        band.x2 = x2;
+        band.slot_accum = energy[i];
     }
 }
 
@@ -552,6 +644,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grouped_biquads_match_independent_energy_windows() {
+        let rate = 44_100.;
+        let config = PrismatonConfig::default();
+        let mut dsp = PrismatonDsp::new(rate, config);
+        let signal: Vec<_> = (0..5207)
+            .map(|i| ((i * 503 % 2017) as f32 - 1008.) / 1024.)
+            .collect();
+        for chunk in signal.chunks(173) {
+            dsp.process_mono(chunk);
+        }
+
+        // Check all complete slots directly, including the scalar tail bands.
+        // A partial last slot must not displace a complete one.
+        for i in 0..dsp.active_bands() {
+            let spec = compute_band_spec(i, rate, config.q_factor, config.topology);
+            let count = signal.len() / spec.slot_step;
+            let first = count.saturating_sub(spec.updates) * spec.slot_step;
+            let mut energy = 0.;
+            let (mut y1, mut y2) = (0., 0.);
+            for n in 0..count * spec.slot_step {
+                let prev = if n < 2 { 0. } else { signal[n - 2] };
+                let y = spec.c2 * (f64::from(signal[n]) - f64::from(prev)) + spec.c0 * y1
+                    - spec.c1 * y2;
+                if n >= first {
+                    energy += y * y;
+                }
+                (y1, y2) = (y, y1);
+            }
+            let mean = energy / (spec.updates * spec.slot_step) as f64;
+            let expected = 10. * (mean as f32).log10();
+            assert!((dsp.spectrum_db()[i] - expected).abs() < 0.0001, "band {i}");
+        }
+    }
+
+    #[test]
+    fn callback_slices_preserve_the_full_block_spectrum() {
+        let pcm: Vec<_> = (0..4096).map(|i| (i as f32 * 0.047).sin()).collect();
+        for topology in [
+            FilterTopology::Ac8TwoPole,
+            FilterTopology::BiquadConstantPeak,
+            FilterTopology::ComplexAnalytic,
+        ] {
+            let cfg = PrismatonConfig {
+                topology,
+                ..Default::default()
+            };
+            let mut full = PrismatonDsp::new(192_000., cfg);
+            let mut split = PrismatonDsp::new(192_000., cfg);
+            for block in pcm.chunks(2048) {
+                full.process_mono(block);
+                for slice in block.chunks(127) {
+                    split.accumulate_mono(slice);
+                }
+                split.finish_block(block.len());
+                assert_eq!(full.spectrum(), split.spectrum());
+                assert_eq!(full.spectrum_db(), split.spectrum_db());
+                assert_eq!(full.spectral_motion(), split.spectral_motion());
+            }
+        }
+    }
+
+    #[test]
+    fn motion_ignores_uniform_gain_and_detects_shape_change() {
+        let mut m = SpectralMotion::default();
+        let mut shape = [0.0; MOTION_BANDS];
+        shape[0] = 1.0;
+        for _ in 0..4 {
+            m.push(shape, 0.01);
+        }
+        let warm = m.elapsed;
+        assert!((warm - 0.04).abs() < 1e-8);
+        shape[0] = 0.25;
+        m.push(shape, 0.01);
+        assert_eq!(m.elapsed, warm);
+        shape.swap(0, 1);
+        m.push(shape, 0.01);
+        assert!(m.elapsed > warm);
+        let before = m.elapsed;
+        m.push([0.0; MOTION_BANDS], 0.01);
+        assert!((m.elapsed - before - 0.01).abs() < 1e-8);
+    }
+
+    #[test]
     fn test_exact_ac8_period_and_frequency_grid() {
         let a4 = compute_band_spec(57, 48_000.0, 20.0, FilterTopology::Ac8TwoPole);
         assert!((a4.period_samples - 109.09091).abs() < 1e-3);
@@ -562,11 +737,23 @@ mod tests {
         assert!((c0.freq_hz - 16.3516).abs() < 0.01);
         // Verify exact `PrismatonVisualizer.dll` table2 (c1 = r ≈ 0.99989) & table3 (2*c2 ≈ 0.000228; DLL embeds +6dB)
         assert!((c0.c1 - 0.99989).abs() < 0.00015, "c0.c1 = {}", c0.c1);
-        assert!((2.0 * c0.c2 - 0.000228).abs() < 0.00002, "2*c0.c2 = {}", 2.0 * c0.c2);
+        assert!(
+            (2.0 * c0.c2 - 0.000228).abs() < 0.00002,
+            "2*c0.c2 = {}",
+            2.0 * c0.c2
+        );
 
         let a4_exact = compute_band_spec(57, 48_000.0, 17.3, FilterTopology::Ac8TwoPole);
-        assert!((a4_exact.c0 - (-0.003316)).abs() < 0.0001, "a4.c0 = {}", a4_exact.c0);
-        assert!((2.0 * a4_exact.c2 - 0.00664).abs() < 0.001, "2*a4.c2 = {}", 2.0 * a4_exact.c2);
+        assert!(
+            (a4_exact.c0 - (-0.003316)).abs() < 0.0001,
+            "a4.c0 = {}",
+            a4_exact.c0
+        );
+        assert!(
+            (2.0 * a4_exact.c2 - 0.00664).abs() < 0.001,
+            "2*a4.c2 = {}",
+            2.0 * a4_exact.c2
+        );
 
         let top = compute_band_spec(126, 48_000.0, 20.0, FilterTopology::Ac8TwoPole);
         assert!((top.period_samples - 2.027).abs() < 0.01);
@@ -577,9 +764,15 @@ mod tests {
     #[test]
     fn test_high_res_192khz_and_384khz_ultrasonic_resonators() {
         // 192 kHz -> 151 bands (up to 94.7 kHz); test ultrasonic band 141 (~56.32 kHz)
-        assert_eq!(active_band_count(192_000.0, BandRangeMode::FullNyquist), 151);
+        assert_eq!(
+            active_band_count(192_000.0, BandRangeMode::FullNyquist),
+            151
+        );
         // 384 kHz -> 163 bands (up to 189.4 kHz); test ultrasonic band 153 (~112.64 kHz)
-        assert_eq!(active_band_count(384_000.0, BandRangeMode::FullNyquist), 163);
+        assert_eq!(
+            active_band_count(384_000.0, BandRangeMode::FullNyquist),
+            163
+        );
 
         for (fs, target_band) in [(192_000.0_f32, 141usize), (384_000.0_f32, 153usize)] {
             let spec = compute_band_spec(target_band, fs, 20.0, FilterTopology::BiquadConstantPeak);

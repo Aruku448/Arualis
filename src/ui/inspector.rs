@@ -186,7 +186,10 @@ pub fn draw_math_inspector(
                     .fixed_decimals(2)
                     .text("基础 Bloom"),
             );
-            ui.checkbox(&mut scene.config.loudness_reactive_bloom, "瞬时响度驱动 Bloom");
+            ui.checkbox(
+                &mut scene.config.loudness_reactive_bloom,
+                "瞬时响度驱动 Bloom",
+            );
             if scene.config.loudness_reactive_bloom {
                 ui.add(
                     egui::Slider::new(&mut scene.config.bloom_reactivity, 0.2..=2.2)
@@ -331,7 +334,10 @@ pub fn draw_math_inspector(
             ui.add_space(4.0);
             ui.checkbox(&mut scene.config.show_ridge_filaments, "地平线垂直光柱");
             ui.checkbox(&mut scene.config.show_floor_reflections, "地板镜面微倒影");
-            ui.checkbox(&mut scene.config.verbatim_lyrics, "逐字歌词扫光 (含人声拟合)");
+            ui.checkbox(
+                &mut scene.config.verbatim_lyrics,
+                "逐字歌词扫光 (含人声拟合)",
+            );
             ui.checkbox(&mut scene.config.show_translation, "显示歌词翻译");
             ui.horizontal(|ui| {
                 ui.add(
@@ -340,7 +346,8 @@ pub fn draw_math_inspector(
                         .suffix(" s")
                         .text("歌词偏移"),
                 );
-                if scene.config.lyric_offset_sec.abs() > 0.005 && ui.small_button("归零").clicked() {
+                if scene.config.lyric_offset_sec.abs() > 0.005 && ui.small_button("归零").clicked()
+                {
                     scene.config.lyric_offset_sec = 0.0;
                 }
             });
@@ -510,7 +517,13 @@ pub fn draw_math_inspector(
                     .size(10.5)
                     .color(muted_col),
             );
-            draw_transfer_curve_plot(ui, cfg.curve_mode, cfg.offset_db, metrics, hud.inspected_band);
+            draw_transfer_curve_plot(
+                ui,
+                cfg.curve_mode,
+                cfg.offset_db,
+                metrics,
+                hud.inspected_band,
+            );
 
             ui.add_space(6.0);
             let spec = compute_band_spec(
@@ -525,7 +538,9 @@ pub fn draw_math_inspector(
                 ""
             };
             let inspect_label = format!("频段 {}{}", band_note_name(hud.inspected_band), band_tag);
-            ui.add(egui::Slider::new(&mut hud.inspected_band, 0..=max_band_idx).text(inspect_label));
+            ui.add(
+                egui::Slider::new(&mut hud.inspected_band, 0..=max_band_idx).text(inspect_label),
+            );
             ui.label(
                 RichText::new(format!(
                     "f={:.2} Hz | T={:.2} smp | span={}\nc0={:.5}  c1={:.5}  c2={:.5}\n{:.1} dB → {:.3}",
@@ -638,7 +653,10 @@ fn draw_category_card(
             for k in 0..8 {
                 let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
                 let dir = Vec2::new(ang.cos(), ang.sin());
-                p.line_segment([ic + dir * 5.8, ic + dir * 8.0], Stroke::new(1.3_f32, icon_col));
+                p.line_segment(
+                    [ic + dir * 5.8, ic + dir * 8.0],
+                    Stroke::new(1.3_f32, icon_col),
+                );
             }
         }
         SettingsPage::WavePhysics => {
@@ -665,7 +683,10 @@ fn draw_category_card(
             p.rect_stroke(
                 back,
                 CornerRadius::same(3),
-                Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(icon_col.r(), icon_col.g(), icon_col.b(), 145)),
+                Stroke::new(
+                    1.25_f32,
+                    Color32::from_rgba_unmultiplied(icon_col.r(), icon_col.g(), icon_col.b(), 145),
+                ),
                 egui::StrokeKind::Middle,
             );
             p.rect_filled(
@@ -678,8 +699,14 @@ fn draw_category_card(
         SettingsPage::AudioSync => {
             // Minimal clock / acoustic sync dial
             p.circle_stroke(ic, 6.8, st);
-            p.line_segment([ic, Pos2::new(ic.x, ic.y - 4.0)], Stroke::new(1.5_f32, icon_col));
-            p.line_segment([ic, Pos2::new(ic.x + 3.4, ic.y + 1.8)], Stroke::new(1.5_f32, icon_col));
+            p.line_segment(
+                [ic, Pos2::new(ic.x, ic.y - 4.0)],
+                Stroke::new(1.5_f32, icon_col),
+            );
+            p.line_segment(
+                [ic, Pos2::new(ic.x + 3.4, ic.y + 1.8)],
+                Stroke::new(1.5_f32, icon_col),
+            );
             p.circle_filled(ic, 1.3, icon_col);
         }
         #[cfg(target_os = "android")]
@@ -701,7 +728,10 @@ fn draw_category_card(
             // 4 crisp vertical spectrum equalizer bars
             for (dx, h) in [(-5.4, 6.0), (-1.8, 12.0), (1.8, 8.5), (5.4, 10.5)] {
                 p.line_segment(
-                    [Pos2::new(ic.x + dx, ic.y + 5.5), Pos2::new(ic.x + dx, ic.y + 5.5 - h)],
+                    [
+                        Pos2::new(ic.x + dx, ic.y + 5.5),
+                        Pos2::new(ic.x + dx, ic.y + 5.5 - h),
+                    ],
                     Stroke::new(1.7_f32, icon_col),
                 );
             }
@@ -727,8 +757,14 @@ fn draw_category_card(
     let cx = rect.right() - 18.0;
     let cy = rect.center().y;
     let ch_col = Color32::from_rgba_unmultiplied(226, 232, 246, if hovered { 235 } else { 125 });
-    p.line_segment([Pos2::new(cx - 3.0, cy - 4.5), Pos2::new(cx + 2.0, cy)], Stroke::new(1.5_f32, ch_col));
-    p.line_segment([Pos2::new(cx + 2.0, cy), Pos2::new(cx - 3.0, cy + 4.5)], Stroke::new(1.5_f32, ch_col));
+    p.line_segment(
+        [Pos2::new(cx - 3.0, cy - 4.5), Pos2::new(cx + 2.0, cy)],
+        Stroke::new(1.5_f32, ch_col),
+    );
+    p.line_segment(
+        [Pos2::new(cx + 2.0, cy), Pos2::new(cx - 3.0, cy + 4.5)],
+        Stroke::new(1.5_f32, ch_col),
+    );
 
     resp
 }
@@ -744,12 +780,19 @@ fn draw_transfer_curve_plot(
     let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(rect, 12.0, Color32::from_rgba_unmultiplied(255, 255, 255, 10));
+    painter.rect_filled(
+        rect,
+        12.0,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+    );
 
     let plot = rect.shrink(8.0);
     let splice_x = plot.left() + 0.6 * plot.width();
     painter.line_segment(
-        [Pos2::new(splice_x, plot.top()), Pos2::new(splice_x, plot.bottom())],
+        [
+            Pos2::new(splice_x, plot.top()),
+            Pos2::new(splice_x, plot.bottom()),
+        ],
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 190, 70, 110)),
     );
 
@@ -1012,7 +1055,11 @@ fn format_device_label(raw: &str) -> String {
             "wired" => "有线耳机".to_string(),
             "usb" => "USB 音频设备".to_string(),
             "speaker" => "本机扬声器".to_string(),
-            _ => "默认输出设备".to_string(),
+            "default" | "" => "默认输出设备".to_string(),
+            _ => raw
+                .strip_prefix("alsa_output.")
+                .unwrap_or(raw)
+                .replace('_', " "),
         }
     }
 }
@@ -1038,11 +1085,7 @@ fn draw_audio_sync_page(
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("当前输出")
-                    .size(11.5)
-                    .color(muted_col),
-            );
+            ui.label(RichText::new("当前输出").size(11.5).color(muted_col));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format_device_label(&hud.active_audio_device))
@@ -1052,15 +1095,22 @@ fn draw_audio_sync_page(
                 );
             });
         });
+        let source = audio.lock_control().track().map(|t| t.sample_rate);
+        let khz = |rate: u32| format!("{:.1} kHz", rate as f32 / 1000.);
+        if let Some(output) = audio.output_rate() {
+            let input = source.map(khz).unwrap_or_else(|| "—".into());
+            ui.small(format!("音源 {input} · 输出流 {}", khz(output)));
+        }
+        if let Some(rate) = hud.system_sample_rate {
+            ui.small(format!("系统混音 {}", khz(rate)));
+        }
         ui.add_space(4.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new("视觉光海与歌词会整体延后对应毫秒数，以对齐蓝牙耳机入耳时刻，并按设备自动记忆。")
-                    .size(10.8)
-                    .color(muted_col),
-            )
-            .wrap(),
-        );
+        let hint = if hud.active_audio_device == "default" {
+            "当前无法识别输出端点，画面与歌词的延迟会保存在默认设备下。"
+        } else {
+            "画面与歌词按设置值延后显示，延迟值随当前输出设备保存。"
+        };
+        ui.add(egui::Label::new(RichText::new(hint).size(10.8).color(muted_col)).wrap());
     });
 
     ui.add_space(10.0);

@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -159,17 +160,20 @@ class LocalPlaybackService : Service() {
         )
 
         val prevAction = Notification.Action.Builder(
-            android.R.drawable.ic_media_previous,
+            Icon.createWithResource(this, android.R.drawable.ic_media_previous),
             "上一首",
             cmdPendingIntent("prev", 1)
         ).build()
         val playPauseAction = Notification.Action.Builder(
-            if (curPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+            Icon.createWithResource(
+                this,
+                if (curPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+            ),
             if (curPlaying) "暂停" else "播放",
             cmdPendingIntent("toggle", 2)
         ).build()
         val nextAction = Notification.Action.Builder(
-            android.R.drawable.ic_media_next,
+            Icon.createWithResource(this, android.R.drawable.ic_media_next),
             "下一首",
             cmdPendingIntent("next", 3)
         ).build()

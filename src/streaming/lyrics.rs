@@ -27,6 +27,8 @@ pub struct LyricLine {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncedLyrics {
     pub lines: Vec<LyricLine>,
+    #[serde(skip)]
+    pub(crate) lite: super::lite::Plan,
 }
 
 impl SyncedLyrics {
@@ -73,7 +75,11 @@ impl SyncedLyrics {
             return None;
         }
         let idx = self.lines.partition_point(|l| l.time_sec <= pos_sec + 0.03);
-        if idx == 0 { None } else { Some(idx - 1) }
+        if idx == 0 {
+            None
+        } else {
+            Some(idx - 1)
+        }
     }
 
     /// Return the original line index and the preceding silence in seconds for camera choreography.
@@ -233,20 +239,7 @@ struct KrcLanguageEntry {
     lyric_content: Vec<Vec<String>>,
 }
 
-/// Fetch synchronized lyrics asynchronously (**strictly verbatim/syllable-level first!**):
-/// 1. Resolve NetEase song ID (from MPRIS URL or public NetEase search -> unlocks AMLL TTML + YRC for local/Spotify too!)
-/// Fetch synced lyrics using a **dual-track parallel race** designed for both global and East Asian users:
-/// - **Track A (Global, low-latency)**: `LRCLIB` (`/api/get` exact match -> `/api/search` fuzzy fallback)
-/// - **Track B (Verbatim + Bilingual)**:
-///   1. **AMLL TTML DB** (`amll-dev/amll-ttml-db/main/ncm-lyrics/{id}.ttml`) — hand-crafted syllable TTML
-///   2. **NetEase YRC** (local YesPlayMusic fast-path -> public `interface3.music.163.com` YRC + `tlyric`)
-///   3. **Kugou Music KRC** (`https://lyrics.kugou.com` XOR+zlib verbatim syllable KRC + bilingual translation)
-///   4. **NetEase LRC + `tlyric`**
-///
-/// Overseas users never wait 8–12 s on blocked/slow mainland APIs: as soon as LRCLIB returns,
-/// Track B is given a short grace window (1.2 s for Latin titles, 2.4 s for CJK/NetEase tracks)
-/// to upgrade to syllable-level / bilingual lyrics before immediately returning LRCLIB.
-/// Backward-compatible wrapper using Detective analysis with default context.
+/// Resolve lyrics without a file path or a known player ecosystem.
 #[allow(dead_code)]
 pub fn fetch_synced_lyrics(
     title: &str,
@@ -259,14 +252,30 @@ pub fn fetch_synced_lyrics(
     fetch_synced_lyrics_with_clues(&clues, duration_sec, mpris_url)
 }
 
-/// Context-aware dual-track lyrics resolver powered by the Detective engine:
-/// - Short-circuits pure instrumental / off-vocal tracks so wrong vocal lyrics are never attached
-/// - Uses inferred region + player ecosystem + passive SourceHealthBoard circuit breaker
-/// - Strictly scores LRCLIB / NetEase / Kugou candidates by artist, title, version & duration
+pub(super) type ProviderTask = Box<dyn FnOnce() + Send>;
+
+/// Race LRCLIB against the TTML, YRC, KRC and translated LRC providers.
+/// A successful LRCLIB result gives the second worker a short grace period
+/// to return word timings or translations. Prefer the player's own timeline.
 pub fn fetch_synced_lyrics_with_clues(
     clues: &TrackClues,
     duration_sec: f64,
     mpris_url: &str,
+) -> SyncedLyrics {
+    let spawn = |task: ProviderTask| {
+        std::thread::spawn(task);
+    };
+    fetch_with_providers(clues, duration_sec, mpris_url, spawn, spawn)
+}
+
+/// Local tracks use persistent provider workers. A grace timeout may leave
+/// one provider running after the other has already supplied the lyrics.
+pub(super) fn fetch_with_providers(
+    clues: &TrackClues,
+    duration_sec: f64,
+    mpris_url: &str,
+    global: impl FnOnce(ProviderTask),
+    verbatim: impl FnOnce(ProviderTask),
 ) -> SyncedLyrics {
     if clues.clean_title.is_empty() || clues.is_instrumental {
         return SyncedLyrics::default();
@@ -310,24 +319,24 @@ pub fn fetch_synced_lyrics_with_clues(
     {
         let tx_g = tx.clone();
         let c = clues.clone();
-        std::thread::spawn(move || {
+        global(Box::new(move || {
             let res = if detective::source_is_available(SourceId::Lrclib) {
                 fetch_lrclib_lyrics(&c, duration_sec)
             } else {
                 None
             };
             let _ = tx_g.send(FetchResult::Global(res));
-        });
+        }));
     }
 
     // Track B: East Asian Verbatim (AMLL TTML / NetEase YRC / Kugou KRC / NetEase LRC+tlyric)
     {
         let tx_v = tx;
         let c = clues.clone();
-        std::thread::spawn(move || {
+        verbatim(Box::new(move || {
             let res = fetch_east_asian_lyrics(&c, duration_sec, direct_ncm_id);
             let _ = tx_v.send(FetchResult::Verbatim(res));
-        });
+        }));
     }
 
     let mut global_res: Option<Option<SyncedLyrics>> = None;
@@ -476,7 +485,12 @@ fn fetch_east_asian_lyrics(
         }
 
         // Tier 2 (Verbatim): NetEase YRC word-by-word lyrics
-        if let Some(yrc) = ncm_yrc {
+        if let Some(mut yrc) = ncm_yrc {
+            if !cfg!(feature = "onnx-align") {
+                if let Some(lrc) = &lrc_fallback {
+                    super::lite::pair(&mut yrc, lrc);
+                }
+            }
             return Some(yrc);
         }
     }
@@ -760,7 +774,7 @@ fn fetch_kugou_krc(
         })
         .filter(|(sc, _)| *sc >= 16)
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
 
     for (_, cand) in scored.into_iter().take(2) {
         if duration_sec > 5.0 && (cand.duration as f64 / 1000.0 - duration_sec).abs() > 12.0 {
@@ -857,7 +871,8 @@ pub fn parse_krc(raw: &str) -> SyncedLyrics {
             if let Some(bytes) = decode_base64(lang_b64.trim()) {
                 if let Ok(lang_str) = String::from_utf8(bytes) {
                     if let Ok(lang_json) = serde_json::from_str::<KrcLanguageJson>(&lang_str) {
-                        if let Some(tr_entry) = lang_json.content.into_iter().find(|e| e.kind == 1) {
+                        if let Some(tr_entry) = lang_json.content.into_iter().find(|e| e.kind == 1)
+                        {
                             translations = tr_entry
                                 .lyric_content
                                 .into_iter()
@@ -873,7 +888,8 @@ pub fn parse_krc(raw: &str) -> SyncedLyrics {
         let Some((start_s, dur_s)) = header.split_once(',') else {
             continue;
         };
-        let (Ok(start_ms), Ok(dur_ms)) = (start_s.trim().parse::<f64>(), dur_s.trim().parse::<f64>())
+        let (Ok(start_ms), Ok(dur_ms)) =
+            (start_s.trim().parse::<f64>(), dur_s.trim().parse::<f64>())
         else {
             continue;
         };
@@ -904,7 +920,8 @@ pub fn parse_krc(raw: &str) -> SyncedLyrics {
                     if !word_text.is_empty() {
                         full_text.push_str(word_text);
                         let w_start = (start_ms + w_off_ms) / 1000.0 + offset_sec;
-                        let w_end = (start_ms + w_off_ms + w_dur_ms.max(40.0)) / 1000.0 + offset_sec;
+                        let w_end =
+                            (start_ms + w_off_ms + w_dur_ms.max(40.0)) / 1000.0 + offset_sec;
                         words.push(LyricWord {
                             start_sec: w_start.max(0.0),
                             end_sec: w_end.max(w_start + 0.04),
@@ -942,7 +959,10 @@ pub fn parse_krc(raw: &str) -> SyncedLyrics {
     }
 
     lines.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
-    SyncedLyrics { lines }
+    SyncedLyrics {
+        lines,
+        ..Default::default()
+    }
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -984,7 +1004,8 @@ pub fn parse_yrc(raw: &str) -> SyncedLyrics {
         let Some((start_s, dur_s)) = header.split_once(',') else {
             continue;
         };
-        let (Ok(start_ms), Ok(dur_ms)) = (start_s.trim().parse::<f64>(), dur_s.trim().parse::<f64>())
+        let (Ok(start_ms), Ok(dur_ms)) =
+            (start_s.trim().parse::<f64>(), dur_s.trim().parse::<f64>())
         else {
             continue;
         };
@@ -1037,11 +1058,14 @@ pub fn parse_yrc(raw: &str) -> SyncedLyrics {
     }
 
     lines.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
-    SyncedLyrics { lines }
+    SyncedLyrics {
+        lines,
+        ..Default::default()
+    }
 }
 
-/// Lightweight zero-dependency Apple Music / AMLL TTML parser:
-/// Extracts `<p begin="..." end="...">` with syllable `<span>` words and `x-translation` sub-lines!
+/// Read common Apple Music and AMLL paragraph, word and translation cues.
+/// Playback accepts incomplete fragments. The editor verifies XML structure separately.
 pub fn parse_ttml(raw: &str) -> SyncedLyrics {
     let mut lines = Vec::new();
     let mut cursor = raw;
@@ -1073,9 +1097,10 @@ pub fn parse_ttml(raw: &str) -> SyncedLyrics {
         if inner.contains("<span") {
             let mut s_cur = inner;
             while let Some(sp_start) = s_cur.find("<span") {
-                // Preserve plain whitespace/text between spans (important for English word spacing!)
+                // The primary text may be plain character data followed by
+                // a translation span, or spaces between timed words.
                 let between = decode_xml_entities(&s_cur[..sp_start]);
-                if !between.is_empty() && !words.is_empty() {
+                if !between.is_empty() && (!words.is_empty() || !between.trim().is_empty()) {
                     if let Some(last_w) = words.last_mut() {
                         last_w.text.push_str(&between);
                     }
@@ -1115,7 +1140,13 @@ pub fn parse_ttml(raw: &str) -> SyncedLyrics {
                             text: sp_text,
                         });
                     }
+                } else if !sp_open.contains("begin=") && words.is_empty() {
+                    // A translation alongside an untimed primary span is a line cue.
+                    main_text.push_str(&sp_text);
                 }
+            }
+            if !s_cur.trim().is_empty() && !s_cur.contains('<') {
+                main_text.push_str(&decode_xml_entities(s_cur));
             }
         } else {
             main_text = decode_xml_entities(inner);
@@ -1135,11 +1166,14 @@ pub fn parse_ttml(raw: &str) -> SyncedLyrics {
     }
 
     lines.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
-    SyncedLyrics { lines }
+    SyncedLyrics {
+        lines,
+        ..Default::default()
+    }
 }
 
-/// Robust LRC parser supporting `[mm:ss.xx]`, `[mm:ss.xxx]`, NetEase `[mm:ss:xx]`,
-/// `[offset:±ms]`, multi-timestamp lines, and Enhanced-LRC inline `<mm:ss.xx>` word extraction.
+/// Parse LRC line timestamps, offsets and repeated cues. Inline Enhanced-LRC
+/// timestamps are stripped from the text without assigning word times.
 pub fn parse_lrc(raw: &str) -> SyncedLyrics {
     let mut raw_lines: Vec<LyricLine> = Vec::new();
     let mut end_markers: Vec<f64> = Vec::new();
@@ -1224,9 +1258,35 @@ pub fn parse_lrc(raw: &str) -> SyncedLyrics {
         c.is_ascii_punctuation()
             || matches!(
                 c,
-                '，' | '。' | '、' | '！' | '？' | '；' | '：' | '…' | '—' | '·' | '～' | '・'
-                    | '（' | '）' | '【' | '】' | '「' | '」' | '『' | '』' | '《' | '》'
-                    | '“' | '”' | '‘' | '’' | '〈' | '〉' | '〔' | '〕'
+                '，' | '。'
+                    | '、'
+                    | '！'
+                    | '？'
+                    | '；'
+                    | '：'
+                    | '…'
+                    | '—'
+                    | '·'
+                    | '～'
+                    | '・'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+                    | '《'
+                    | '》'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | '〈'
+                    | '〉'
+                    | '〔'
+                    | '〕'
             )
     };
     let is_kana = |c: char| -> bool { ('\u{3040}'..='\u{30FF}').contains(&c) || c == 'ー' };
@@ -1295,14 +1355,18 @@ pub fn parse_lrc(raw: &str) -> SyncedLyrics {
                 if gap <= 11.5 {
                     (next_t - 0.08).max(t0 + 0.4)
                 } else {
-                    let est_dur = (effective_units(&lines[i].text) * median_pace * 1.12).clamp(3.2, 11.5);
+                    let est_dur =
+                        (effective_units(&lines[i].text) * median_pace * 1.12).clamp(3.2, 11.5);
                     (t0 + est_dur).min(next_t - 0.08)
                 }
             }
         };
     }
 
-    SyncedLyrics { lines }
+    SyncedLyrics {
+        lines,
+        ..Default::default()
+    }
 }
 
 /// Attach bilingual translations from an LRC `tlyric` string with robust median-offset calibration
@@ -1323,7 +1387,11 @@ fn inherit_translations(main_lines: &mut [LyricLine], source_lines: &[LyricLine]
         let mut best_abs = 2.5_f64;
         let mut best_signed = None;
         for src in source_lines {
-            let tr_text = src.translation.as_deref().unwrap_or(src.text.as_str()).trim();
+            let tr_text = src
+                .translation
+                .as_deref()
+                .unwrap_or(src.text.as_str())
+                .trim();
             if tr_text.is_empty() || tr_text == line.text {
                 continue;
             }
@@ -1358,7 +1426,11 @@ fn inherit_translations(main_lines: &mut [LyricLine], source_lines: &[LyricLine]
             if used[idx] {
                 continue;
             }
-            let tr_text = src.translation.as_deref().unwrap_or(src.text.as_str()).trim();
+            let tr_text = src
+                .translation
+                .as_deref()
+                .unwrap_or(src.text.as_str())
+                .trim();
             if tr_text.is_empty() || tr_text == line.text {
                 continue;
             }
@@ -1401,12 +1473,10 @@ fn parse_ttml_time(s: &str) -> Option<f64> {
 }
 
 fn decode_xml_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
+    // Decode once so e.g. `&amp;lt;` remains the literal text `&lt;`.
+    quick_xml::escape::unescape(s)
+        .unwrap_or_else(|_| s.into())
+        .into_owned()
 }
 
 /// Parse `[mm:ss.xx]`, `[mm:ss.xxx]`, NetEase `[mm:ss:xx]`, or `[hh:mm:ss.xx]`.
@@ -1458,8 +1528,23 @@ fn strip_inline_lrc_tags(s: &str) -> String {
 
 fn is_credit_metadata_line(text: &str) -> bool {
     let prefixes = [
-        "作词 :", "作词:", "作词：", "作曲 :", "作曲:", "作曲：", "编曲 :", "编曲:", "编曲：",
-        "制作人 :", "制作人:", "混音 :", "混音:", "母带 :", "母带:", "词：", "曲：",
+        "作词 :",
+        "作词:",
+        "作词：",
+        "作曲 :",
+        "作曲:",
+        "作曲：",
+        "编曲 :",
+        "编曲:",
+        "编曲：",
+        "制作人 :",
+        "制作人:",
+        "混音 :",
+        "混音:",
+        "母带 :",
+        "母带:",
+        "词：",
+        "曲：",
     ];
     prefixes.iter().any(|p| text.starts_with(p))
 }
@@ -1656,5 +1741,4 @@ mod tests {
         assert!((krc.lines[0].words[1].start_sec - 2.140).abs() < 0.002);
         assert_eq!(krc.lines[0].translation.as_deref(), Some("Like sinking"));
     }
-
 }

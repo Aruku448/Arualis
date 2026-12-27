@@ -1,5 +1,4 @@
-use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use super::{CANONICAL_SAMPLE_RATE, MAX_BANDS, NUM_BANDS};
 
@@ -17,12 +16,14 @@ pub struct AudioFrameMetrics {
     /// (simulates `EAkCallbackType::MusicSyncBeat` / `MusicSyncUserCue`).
     pub beat_counter: u64,
     pub beat_strength: f32,
-    /// Real-time estimated tempo in BPM (median-filtered inter-onset interval, folded to 70..175 BPM).
+    /// Tempo from the fractional-lag comb tempogram, in 72..=178 BPM.
     pub estimated_bpm: f32,
     /// Stereo Mid/Side center-panned vocal presence (`0.0` = breath/instrumental, `1.0` = active lead vocal).
     pub vocal_presence: f32,
     /// Sharp positive center-vocal syllable attack transient (`0.0..1.0`).
     pub vocal_onset: f32,
+    /// Integrated, normalized spectral motion in seconds since the DSP reset.
+    pub spectral_motion: Option<f64>,
     pub sample_rate: f32,
 }
 
@@ -41,63 +42,57 @@ impl Default for AudioFrameMetrics {
             estimated_bpm: 120.0,
             vocal_presence: 0.0,
             vocal_onset: 0.0,
+            spectral_motion: None,
             sample_rate: CANONICAL_SAMPLE_RATE,
         }
     }
 }
 
-/// Lock-free single-writer, multi-reader **Seqlock** bridge between the audio thread
-/// and the render/UI thread (matching §8's "双缓冲 / seqlock 防撕裂").
-pub struct SpectrumBridge {
-    seq: AtomicU64,
-    data: UnsafeCell<AudioFrameMetrics>,
-}
-
-unsafe impl Sync for SpectrumBridge {}
-unsafe impl Send for SpectrumBridge {}
+/// Only completed snapshots are visible. A slow reader can cost one visual
+/// update, but the audio callback never waits for the UI or metadata watcher.
+#[derive(Default)]
+pub struct SpectrumBridge(Mutex<AudioFrameMetrics>);
 
 impl SpectrumBridge {
     pub fn new() -> Self {
-        Self {
-            seq: AtomicU64::new(0),
-            data: UnsafeCell::new(AudioFrameMetrics::default()),
+        Self::default()
+    }
+
+    pub fn publish(&self, metrics: &AudioFrameMetrics) -> bool {
+        if let Ok(mut slot) = self.0.try_lock() {
+            *slot = *metrics;
+            true
+        } else {
+            false
         }
     }
 
-    #[inline]
-    pub fn publish(&self, metrics: &AudioFrameMetrics) {
-        let s = self.seq.load(Ordering::Relaxed);
-        self.seq.store(s.wrapping_add(1), Ordering::Release);
-        std::sync::atomic::fence(Ordering::Release);
-        unsafe {
-            *self.data.get() = *metrics;
-        }
-        std::sync::atomic::fence(Ordering::Release);
-        self.seq.store(s.wrapping_add(2), Ordering::Release);
-    }
-
-    #[inline]
     pub fn read(&self) -> AudioFrameMetrics {
-        loop {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let snapshot = unsafe { *self.data.get() };
-            std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::Acquire);
-            if s1 == s2 {
-                return snapshot;
-            }
-        }
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
-impl Default for SpectrumBridge {
-    fn default() -> Self {
-        Self::new()
-    }
+#[test]
+fn concurrent_readers_observe_whole_spectrum_frames() {
+    let bridge = SpectrumBridge::new();
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                for _ in 0..2000 {
+                    let frame = bridge.read();
+                    assert!(frame.spectrum.iter().all(|&x| x == frame.rms));
+                }
+            });
+        }
+        for n in 1..=2000 {
+            let rms = n as f32;
+            bridge.publish(&AudioFrameMetrics {
+                spectrum: [rms; MAX_BANDS],
+                rms,
+                ..Default::default()
+            });
+        }
+    });
 }
 
 const ONSET_RING_LEN: usize = 512;
@@ -249,9 +244,9 @@ impl BeatDetector {
         self.eval_count = self.eval_count.saturating_add(1);
         let decay = if self.eval_count <= 8 { 0.72 } else { 0.94 };
         let gain = 1.0 - decay;
-        for bin in 0..BPM_BINS {
-            let norm_s = (scores[bin] / score_max).powf(2.0);
-            self.tempo_belief[bin] = self.tempo_belief[bin] * decay + norm_s * gain;
+        for (belief, score) in self.tempo_belief.iter_mut().zip(scores) {
+            let norm_s = (score / score_max).powf(2.0);
+            *belief = *belief * decay + norm_s * gain;
         }
 
         // Find dominant belief peak
@@ -290,9 +285,7 @@ impl BeatDetector {
             }
         } else {
             // Lock-in hysteresis: ignore stray fills/syncopation unless new tempo decisively wins (>22%)
-            let cur_bin = (self.estimated_bpm.round() as usize)
-                .clamp(BPM_MIN, BPM_MAX)
-                - BPM_MIN;
+            let cur_bin = (self.estimated_bpm.round() as usize).clamp(BPM_MIN, BPM_MAX) - BPM_MIN;
             let cur_val = self.tempo_belief[cur_bin];
             let diff = (peak_bpm - self.estimated_bpm).abs();
             if diff <= 3.0 {
@@ -306,34 +299,31 @@ impl BeatDetector {
     }
 
     /// Returns `(spectral_flux, bass_energy, beat_counter, beat_strength, estimated_bpm)`.
-    pub fn update(&mut self, spectrum: &[f32; MAX_BANDS], block_dt_sec: f64) -> (f32, f32, u64, f32, f32) {
+    pub fn update(
+        &mut self,
+        spectrum: &[f32; MAX_BANDS],
+        block_dt_sec: f64,
+    ) -> (f32, f32, u64, f32, f32) {
         let dt_f = (block_dt_sec as f32).clamp(0.002, 0.05);
         self.avg_dt += (dt_f - self.avg_dt) * 0.05;
 
-        // Multi-band weighted half-wave spectral flux:
-        // Detects beats across kick/bass (6..38), snare/piano/vocals (38..78), and crisp transients (78..108)
-        // so acoustic, orchestral, and vocal-led streaming tracks lock tempo just as reliably as EDM!
-        let mut bass_flux = 0.0_f32;
-        let mut mid_flux = 0.0_f32;
-        let mut high_flux = 0.0_f32;
-        let mut bass = 0.0_f32;
+        // Half-wave spectral flux for bass, midrange and high transients.
         let mut total_energy = 0.0_f32;
-
-        for i in 6..38 {
-            let diff = (spectrum[i] - self.prev_spectrum[i]).max(0.0);
-            bass_flux += diff;
-            bass += spectrum[i];
-            total_energy += spectrum[i];
-        }
-        for i in 38..78 {
-            mid_flux += (spectrum[i] - self.prev_spectrum[i]).max(0.0);
-            total_energy += spectrum[i];
-        }
-        for i in 78..108 {
-            high_flux += (spectrum[i] - self.prev_spectrum[i]).max(0.0);
-            total_energy += spectrum[i];
-        }
-        bass /= 32.0;
+        let flux = |total_energy: &mut f32, bands: std::ops::Range<usize>| {
+            let mut sum = 0.0;
+            for (&level, &last) in spectrum[bands.clone()]
+                .iter()
+                .zip(&self.prev_spectrum[bands])
+            {
+                sum += (level - last).max(0.0);
+                *total_energy += level;
+            }
+            sum
+        };
+        let bass_flux = flux(&mut total_energy, 6..38);
+        let bass = total_energy / 32.0;
+        let mid_flux = flux(&mut total_energy, 38..78);
+        let high_flux = flux(&mut total_energy, 78..108);
         total_energy /= 102.0;
 
         // Auto-wipe old song's tempogram after >1.35s of inter-track silence
@@ -392,7 +382,13 @@ impl BeatDetector {
             self.cooldown_frames = (beat_frames.round() as u32).clamp(16, 36);
         }
 
-        (flux, bass, self.beat_counter, beat_strength, self.estimated_bpm)
+        (
+            flux,
+            bass,
+            self.beat_counter,
+            beat_strength,
+            self.estimated_bpm,
+        )
     }
 }
 
@@ -603,7 +599,13 @@ mod tests {
             p_breath = det.finish_block(dt).0;
         }
 
-        assert!(p_sing > 0.65, "Expected high vocal presence while singing, got {p_sing}");
-        assert!(p_breath < 0.10, "Expected near-zero vocal presence during stereo breath, got {p_breath}");
+        assert!(
+            p_sing > 0.65,
+            "Expected high vocal presence while singing, got {p_sing}"
+        );
+        assert!(
+            p_breath < 0.10,
+            "Expected near-zero vocal presence during stereo breath, got {p_breath}"
+        );
     }
 }

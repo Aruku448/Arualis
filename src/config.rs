@@ -7,7 +7,7 @@ use crate::dsp::PrismatonConfig;
 use crate::visual::VisualConfig;
 
 /// Persistent user configuration saved to `~/.config/arualis/config.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub visual: VisualConfig,
@@ -16,17 +16,21 @@ pub struct AppConfig {
     pub device_latency_profiles: BTreeMap<String, f32>,
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            visual: VisualConfig::default(),
-            dsp: PrismatonConfig::default(),
-            device_latency_profiles: BTreeMap::new(),
-        }
-    }
-}
-
 impl AppConfig {
+    /// Migrate the former desktop-wide delay only for the first identifiable
+    /// output. A new endpoint must not inherit the last device's calibration.
+    pub fn initial_delay_ms(&self, device: &str) -> f32 {
+        let profiles = &self.device_latency_profiles;
+        let delay = if profiles.is_empty() {
+            self.visual.audio_sync_delay_ms
+        } else if profiles.len() == 1 && profiles.contains_key("default") {
+            profiles["default"]
+        } else {
+            profiles.get(device).copied().unwrap_or_default()
+        };
+        delay.clamp(0.0, 500.0)
+    }
+
     pub fn config_path() -> Option<PathBuf> {
         #[cfg(target_os = "windows")]
         {
@@ -38,12 +42,16 @@ impl AppConfig {
             return std::env::var("USERPROFILE")
                 .ok()
                 .filter(|h| !h.trim().is_empty())
-                .map(|h| PathBuf::from(h).join(".config").join("arualis").join("config.json"));
+                .map(|h| {
+                    PathBuf::from(h)
+                        .join(".config")
+                        .join("arualis")
+                        .join("config.json")
+                });
         }
         #[cfg(target_os = "android")]
         {
-            return crate::android_bridge::internal_data_dir()
-                .map(|d| d.join("config.json"));
+            return crate::android_bridge::internal_data_dir().map(|d| d.join("config.json"));
         }
         #[cfg(not(any(target_os = "windows", target_os = "android")))]
         {
@@ -73,7 +81,10 @@ impl AppConfig {
                 cfg
             }
             Err(e) => {
-                log::warn!("Invalid config at {} ({e}); using defaults.", path.display());
+                log::warn!(
+                    "Invalid config at {} ({e}); using defaults.",
+                    path.display()
+                );
                 Self::default()
             }
         }
@@ -97,4 +108,16 @@ impl AppConfig {
             }
         }
     }
+}
+
+#[test]
+fn migrate_default_delay_only_until_a_device_is_known() {
+    let mut cfg = AppConfig::default();
+    cfg.visual.audio_sync_delay_ms = 25.;
+    assert_eq!(cfg.initial_delay_ms("usb"), 25.);
+    cfg.device_latency_profiles.insert("default".into(), 145.);
+    assert_eq!(cfg.initial_delay_ms("usb"), 145.);
+    cfg.device_latency_profiles.insert("usb".into(), 32.);
+    assert_eq!(cfg.initial_delay_ms("usb"), 32.);
+    assert_eq!(cfg.initial_delay_ms("speaker"), 0.);
 }

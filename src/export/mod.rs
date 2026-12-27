@@ -1,4 +1,7 @@
-use std::io::Write;
+mod audio;
+mod live;
+mod readback;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -7,22 +10,18 @@ use bytemuck::{Pod, Zeroable};
 use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Vec2};
 use wgpu::util::DeviceExt;
 
-use crate::audio::load_audio_file;
-use crate::dsp::{
-    AudioFrameMetrics, BeatDetector, CenterVocalDetector, PrismatonConfig, PrismatonDsp,
+use crate::audio::decoder::PcmReader;
+use crate::render::{
+    create_billboard_pipeline, BILLBOARD_VERTICES, HDR_FORMAT, MAX_DOTS, UI_OVERLAY_FORMAT,
 };
 use crate::streaming::color_extract::extract_atmosphere_from_bytes;
 use crate::streaming::lyrics::{attach_translations, parse_lrc, SyncedLyrics};
 use crate::streaming::offline_align;
-#[cfg(feature = "onnx-align")]
-use crate::streaming::onnx_align;
 use crate::ui::install_system_fonts;
 use crate::ui::lyrics::AmllLyricsRenderer;
-use crate::visual::{BillboardDot, CameraSequencePace, CameraUniform, VisualConfig, VisualizerScene};
-
-const MAX_DOTS: usize = 65_536;
-const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const UI_OVERLAY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+use crate::visual::{
+    BillboardDot, CameraSequencePace, CameraUniform, VisualConfig, VisualizerScene,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -81,6 +80,7 @@ pub struct ExportArgs {
     pub skyline_mix: f32,
     pub bitrate_mbps: u32,
     pub full_finale: bool,
+    pub sleeping: bool,
 }
 
 impl ExportArgs {
@@ -97,33 +97,63 @@ impl ExportArgs {
         };
         let audio = PathBuf::from(get_val("--audio").expect("--audio <path> is required"));
         let output = PathBuf::from(get_val("--output").expect("--output <path> is required"));
-        let assets_dir = PathBuf::from(
-            get_val("--assets-dir").unwrap_or_else(|| "assets/kairo_remake".to_string()),
-        );
+        let assets_dir = PathBuf::from(get_val("--assets-dir").unwrap_or_else(|| {
+            std::env::var("ARUALIS_KAIRO_ASSETS").unwrap_or_else(|_| {
+                if Path::new("../kairo/assets/kairo_remake").is_dir() {
+                    "../kairo/assets/kairo_remake".to_string()
+                } else {
+                    "assets/kairo_remake".to_string()
+                }
+            })
+        }));
         Some(Self {
             audio,
             lyrics: get_val("--lyrics").map(PathBuf::from),
             output,
             assets_dir,
             cover: get_val("--cover").map(PathBuf::from),
-            width: get_val("--width").and_then(|s| s.parse().ok()).unwrap_or(3840),
-            height: get_val("--height").and_then(|s| s.parse().ok()).unwrap_or(2160),
+            width: get_val("--width")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3840),
+            height: get_val("--height")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2160),
             fps: get_val("--fps").and_then(|s| s.parse().ok()).unwrap_or(60),
-            start_sec: get_val("--start").and_then(|s| s.parse().ok()).unwrap_or(0.0),
-            duration_sec: get_val("--duration").and_then(|s| s.parse().ok()).unwrap_or(30.0),
+            start_sec: get_val("--start")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0),
+            duration_sec: get_val("--duration")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(30.0),
             title: get_val("--title").unwrap_or_else(|| "君と私と穏やかな旅".to_string()),
             circle: get_val("--circle").unwrap_or_else(|| "回路-kairo-".to_string()),
             original_music: get_val("--original")
                 .unwrap_or_else(|| "原曲：ヒロシゲ36号 ～ Neo Super-Express (ZUN)".to_string()),
-            credits_line: get_val("--credits")
-                .unwrap_or_else(|| "Lyric / Arrange: ke · 2014/11/24 博麗神社秋季例大祭1".to_string()),
-            sun_start_deg: get_val("--sun-start").and_then(|s| s.parse().ok()).unwrap_or(-1.5),
-            sun_end_deg: get_val("--sun-end").and_then(|s| s.parse().ok()).unwrap_or(-22.0),
-            train_opacity: get_val("--train").and_then(|s| s.parse().ok()).unwrap_or(1.0),
-            empty_start: get_val("--empty-start").and_then(|s| s.parse().ok()).unwrap_or(0.0),
-            empty_end: get_val("--empty-end").and_then(|s| s.parse().ok()).unwrap_or(0.0),
-            skyline_mix: get_val("--skyline").and_then(|s| s.parse().ok()).unwrap_or(0.35),
-            bitrate_mbps: get_val("--bitrate").and_then(|s| s.parse().ok()).unwrap_or(24),
+            credits_line: get_val("--credits").unwrap_or_else(|| {
+                "Lyric / Arrange: ke · 2014/11/24 博麗神社秋季例大祭1".to_string()
+            }),
+            sun_start_deg: get_val("--sun-start")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(-1.5),
+            sun_end_deg: get_val("--sun-end")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(-22.0),
+            train_opacity: get_val("--train")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1.0),
+            empty_start: get_val("--empty-start")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0),
+            empty_end: get_val("--empty-end")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0),
+            skyline_mix: get_val("--skyline")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.35),
+            bitrate_mbps: get_val("--bitrate")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(24),
+            sleeping: args.iter().any(|a| a == "--sleeping"),
             full_finale: args.iter().any(|a| a == "--full-finale"),
         })
     }
@@ -205,7 +235,12 @@ pub fn run_export(args: ExportArgs) {
     let w = args.width & !1;
     let h = args.height & !1;
     let fps = args.fps.max(24);
-    let total_frames = (args.duration_sec * fps as f64).round().max(1.0) as u64;
+    let total_frames = (args.duration_sec * fps as f64).round().max(1.0) as i64;
+    // 1. Keep the supplied source open across the preroll and the clip.
+    let mut reader = PcmReader::open(&args.audio)
+        .unwrap_or_else(|e| panic!("Failed to open {}: {e}", args.audio.display()));
+    let track = reader.track.clone();
+    let clock = audio::FrameClock::new(track.sample_rate, fps, args.start_sec);
     let dt = 1.0 / fps as f32;
 
     println!(
@@ -213,24 +248,20 @@ pub fn run_export(args: ExportArgs) {
         w,
         h,
         fps,
-        args.start_sec,
-        args.start_sec + args.duration_sec,
+        clock.time_at(0),
+        clock.time_at(total_frames),
         total_frames,
         args.bitrate_mbps
     );
 
-    // 1. Decode lossless FLAC audio
-    let track = load_audio_file(&args.audio)
-        .unwrap_or_else(|e| panic!("Failed to decode {}: {e}", args.audio.display()));
-    let sr = track.sample_rate as usize;
-    let total_audio_frames = track.samples.len();
-    let duration_secs = total_audio_frames as f64 / sr.max(1) as f64;
     println!(
-        "[Audio] Loaded {} ({} Hz, stereo, {:.2}s)",
-        track.title, sr, duration_secs
+        "[Audio] {} ({} Hz, stereo, {:.2}s)",
+        track.title,
+        track.sample_rate,
+        track.duration_sec()
     );
 
-    // 2. Load synced bilingual lyrics & run HIGH-PRECISION OFFLINE ONNX FORCED ALIGNMENT!
+    // 2. Load lyrics and align locally, falling back to Lite when ONNX is unavailable.
     let mut lyrics: SyncedLyrics = if let Some(ref lp) = args.lyrics {
         let raw = std::fs::read_to_string(lp)
             .unwrap_or_else(|e| panic!("Failed to read lyrics {}: {e}", lp.display()));
@@ -247,49 +278,14 @@ pub fn run_export(args: ExportArgs) {
         SyncedLyrics::default()
     };
     if !lyrics.lines.is_empty() {
-        #[cfg_attr(not(feature = "onnx-align"), allow(unused_mut))]
-        let mut used_onnx = false;
-        #[cfg(feature = "onnx-align")]
-        {
-            let shift = offline_align::calibrate_global_offset_only(
-                &mut lyrics,
-                &track.samples,
-                track.sample_rate,
-            );
-            println!("[Lyrics] Global acoustic offset calibrated: {:+.3}s", shift);
-            match onnx_align::try_align_local_lyrics_onnx(
-                &mut lyrics,
-                &track.samples,
-                track.sample_rate,
-            ) {
-                Ok(true) => {
-                    used_onnx = true;
-                    let word_lines = lyrics.lines.iter().filter(|l| !l.words.is_empty()).count();
-                    let total_words: usize = lyrics.lines.iter().map(|l| l.words.len()).sum();
-                    println!(
-                        "[Lyrics] ONNX CTC Forced Alignment SUCCESS: {}/{} lines, {} word timestamps!",
-                        word_lines,
-                        lyrics.lines.len(),
-                        total_words
-                    );
-                }
-                Ok(false) => println!("[Lyrics] ONNX model not available; falling back to HPSS+Viterbi."),
-                Err(e) => println!("[Lyrics] ONNX alignment error ({e}); falling back to HPSS+Viterbi."),
-            }
-        }
-        if !used_onnx {
-            let shift = offline_align::align_local_lyrics_offline(
-                &mut lyrics,
-                &track.samples,
-                track.sample_rate,
-                true,
-            );
-            let total_words: usize = lyrics.lines.iter().map(|l| l.words.len()).sum();
-            println!(
-                "[Lyrics] HPSS+Viterbi offline alignment done (shift {:+.3}s, {} words)",
-                shift, total_words
-            );
-        }
+        let alignment = offline_align::align_track(&mut lyrics, &track, true, &|| false)
+            .unwrap_or_else(|e| panic!("Failed to align lyrics: {e}"));
+        let method = if alignment.used_onnx { "ONNX" } else { "Lite" };
+        let words: usize = lyrics.lines.iter().map(|line| line.words.len()).sum();
+        println!(
+            "[Lyrics] {method} alignment (shift {:+.3}s, {words} words)",
+            alignment.shift
+        );
     }
     println!("[Lyrics] Ready with {} synced lines", lyrics.lines.len());
 
@@ -384,7 +380,11 @@ pub fn run_export(args: ExportArgs) {
             entry_point: Some("fs_grid"),
             targets: &[Some(wgpu::ColorTargetState {
                 format: HDR_FORMAT,
-                blend: Some(additive_blend),
+                blend: Some(if args.sleeping {
+                    wgpu::BlendState::ALPHA_BLENDING
+                } else {
+                    additive_blend
+                }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),
@@ -399,54 +399,8 @@ pub fn run_export(args: ExportArgs) {
         cache: None,
     });
 
-    let billboard_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Billboard Pipeline"),
-        layout: Some(&scene_pl),
-        vertex: wgpu::VertexState {
-            module: &core_shader,
-            entry_point: Some("vs_billboard"),
-            buffers: &[wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<BillboardDot>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &[
-                    wgpu::VertexAttribute {
-                        offset: 0,
-                        shader_location: 0,
-                        format: wgpu::VertexFormat::Float32x4,
-                    },
-                    wgpu::VertexAttribute {
-                        offset: 16,
-                        shader_location: 1,
-                        format: wgpu::VertexFormat::Float32x4,
-                    },
-                    wgpu::VertexAttribute {
-                        offset: 32,
-                        shader_location: 2,
-                        format: wgpu::VertexFormat::Float32x4,
-                    },
-                ],
-            }],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &core_shader,
-            entry_point: Some("fs_billboard"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: HDR_FORMAT,
-                blend: Some(additive_blend),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleStrip,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview: None,
-        cache: None,
-    });
+    let billboard_pipeline =
+        create_billboard_pipeline(&device, &core_shader, &scene_pl, additive_blend);
 
     // Samplers
     let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -554,12 +508,11 @@ pub fn run_export(args: ExportArgs) {
         cache: None,
     });
 
-    // Allocate 4K HDR scene, 4K UI overlay, 4-mip bloom pyramid, and 4K PQ output texture
+    // Allocate scene, overlay and PQ targets at the requested output size.
     let rt_usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-    let hdr_view = create_tex(&device, w, h, HDR_FORMAT, rt_usage, "4K HDR Scene");
-    let ui_overlay_view =
-        create_tex(&device, w, h, UI_OVERLAY_FORMAT, rt_usage, "4K UI Overlay");
-    let pq_view = create_tex(&device, w, h, HDR_FORMAT, rt_usage, "4K BT2020 PQ");
+    let hdr_view = create_tex(&device, w, h, HDR_FORMAT, rt_usage, "HDR Scene");
+    let ui_overlay_view = create_tex(&device, w, h, UI_OVERLAY_FORMAT, rt_usage, "UI Overlay");
+    let pq_view = create_tex(&device, w, h, HDR_FORMAT, rt_usage, "BT2020 PQ");
 
     let mut mw = (w / 2).max(1);
     let mut mh = (h / 2).max(1);
@@ -628,13 +581,17 @@ pub fn run_export(args: ExportArgs) {
     let train_both_view = load_rgba_texture(
         &device,
         &queue,
-        &args.assets_dir.join("train/train_carriage_obsidian_gold_alpha.png"),
+        &args
+            .assets_dir
+            .join("train/train_carriage_obsidian_gold_alpha.png"),
         "Obsidian Gold Carriage",
     );
     let train_empty_view = load_rgba_texture(
         &device,
         &queue,
-        &args.assets_dir.join("train/train_hifuu_chars_colored_alpha.png"),
+        &args
+            .assets_dir
+            .join("train/train_hifuu_chars_colored_alpha.png"),
         "Hifuu Ivory Spot-Colored Characters",
     );
     let city_skyline_view = load_rgba_texture(
@@ -705,16 +662,46 @@ pub fn run_export(args: ExportArgs) {
         label: Some("Hifuu BG"),
         layout: &hifuu_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr_view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&mips[0]) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&ui_overlay_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&train_both_view) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&train_empty_view) },
-            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&city_skyline_view) },
-            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&forest_skyline_view) },
-            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&linear_sampler) },
-            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&repeat_sampler) },
-            wgpu::BindGroupEntry { binding: 9, resource: hifuu_uniform_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&hdr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&mips[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&ui_overlay_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&train_both_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&train_empty_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&city_skyline_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&forest_skyline_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(&linear_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::Sampler(&repeat_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: hifuu_uniform_buf.as_entire_binding(),
+            },
         ],
     });
     let hifuu_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -756,12 +743,7 @@ pub fn run_export(args: ExportArgs) {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
-    let p010_staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("P010 Staging"),
-        size: p010_bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let mut readback = readback::FrameReadback::new(&device, &queue, &p010_gpu_buf);
     let pack_params = PackParams {
         width: w,
         height: h,
@@ -812,9 +794,18 @@ pub fn run_export(args: ExportArgs) {
         label: Some("Pack P010 BG"),
         layout: &pack_bgl,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pq_view) },
-            wgpu::BindGroupEntry { binding: 1, resource: p010_gpu_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: pack_params_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&pq_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: p010_gpu_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: pack_params_buf.as_entire_binding(),
+            },
         ],
     });
     let pack_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -858,11 +849,15 @@ pub fn run_export(args: ExportArgs) {
     };
     let cover_tex = load_egui_tex(&cover_path, "export_cover");
     let emblem_tex = load_egui_tex(
-        &args.assets_dir.join("transparent/kairo_emblem_gold_alpha.png"),
+        &args
+            .assets_dir
+            .join("transparent/kairo_emblem_gold_alpha.png"),
         "kairo_emblem",
     );
     let rail_arcs_tex = load_egui_tex(
-        &args.assets_dir.join("transparent/golden_rail_arcs_alpha.png"),
+        &args
+            .assets_dir
+            .join("transparent/golden_rail_arcs_alpha.png"),
         "golden_rail_arcs",
     );
     let yukari_tex = load_egui_tex(
@@ -871,17 +866,37 @@ pub fn run_export(args: ExportArgs) {
     );
 
     // 6. Initialize DSP + VisualizerScene (seeded with album palette!)
-    let dsp_cfg = PrismatonConfig::default();
-    let mut dsp = PrismatonDsp::new(sr as f32, dsp_cfg);
-    let mut beat_det = BeatDetector::new();
-    let mut vocal_det = CenterVocalDetector::new(sr as f32);
-
+    let settings = args.sleeping.then(crate::config::AppConfig::load);
+    let dsp_cfg = settings.as_ref().map(|s| s.dsp).unwrap_or_default();
+    let live = args.sleeping.then(|| {
+        live::LivePass::new(
+            &device,
+            &hdr_view,
+            &mips[0],
+            &mips[3],
+            &ui_overlay_view,
+            &linear_sampler,
+        )
+    });
     let mut scene = VisualizerScene::new();
     scene.config = VisualConfig::default();
     scene.config.bloom_intensity = 0.78;
     scene.config.brightness_gain = 1.08;
     // Unhurried, contemplative long-shot cinematography for the poetic Hiroshige 36 ballad!
     scene.config.camera_pace = CameraSequencePace::Long;
+
+    if args.sleeping {
+        assert!(!args.full_finale, "Choose one score per export");
+        scene.config = settings.unwrap().visual;
+        scene.config.layout = crate::visual::VisualLayout::Ac8HorizonField;
+        scene.config.wave_physics = crate::visual::WavePhysicsMode::ContinuousCubicAdvection;
+        scene.config.palette = crate::visual::ColorPalette::CoverAuto;
+        scene.chapter = Some(&crate::visual::kairo::chapters()[7]);
+        let mut score = crate::visual::sleeping::Score::default();
+        score.particles = true;
+        score.camera = true;
+        scene.sleeping = Some(Box::new(score));
+    }
 
     let mut accent_rgb = [0.88_f32, 0.74, 0.48];
     if let Some(ref bytes) = cover_bytes {
@@ -891,70 +906,32 @@ pub fn run_export(args: ExportArgs) {
         }
     }
 
-    // Warm up DSP for 1.5s before `start_sec` so spectrum/beat envelopes start naturally!
-    let warmup_start = (args.start_sec - 1.5).max(0.0);
-    let warmup_frames = ((args.start_sec - warmup_start) * fps as f64).round() as u64;
-    let mut mono_buf = Vec::with_capacity(4096);
-
-    let step_audio_frame = |frame_idx_sec: f64,
-                            dsp: &mut PrismatonDsp,
-                            beat_det: &mut BeatDetector,
-                            vocal_det: &mut CenterVocalDetector,
-                            mono_buf: &mut Vec<f32>|
-     -> AudioFrameMetrics {
-        let s0 = (frame_idx_sec * sr as f64) as usize;
-        let s1 = (((frame_idx_sec + 1.0 / fps as f64) * sr as f64) as usize).min(total_audio_frames);
-        mono_buf.clear();
-        let mut sum_sq = 0.0_f32;
-        let mut peak = 0.0_f32;
-        if s0 < s1 {
-            for f in s0..s1 {
-                let [l, r] = track.samples[f];
-                vocal_det.feed_stereo(l, r);
-                let m = 0.5 * (l + r);
-                mono_buf.push(m);
-                sum_sq += m * m;
-                peak = peak.max(l.abs().max(r.abs()));
-            }
-        }
-        let n = mono_buf.len().max(1);
-        let rms = (sum_sq / n as f32).sqrt();
-        let block_dt = n as f64 / sr.max(1) as f64;
-
-        dsp.process_mono(mono_buf);
-        let spectrum = *dsp.spectrum();
-        let spectrum_db = *dsp.spectrum_db();
-        let (spectral_flux, bass_energy, beat_counter, beat_strength, estimated_bpm) =
-            beat_det.update(&spectrum, block_dt);
-        let (vocal_presence, vocal_onset) = vocal_det.finish_block(block_dt as f32);
-
-        AudioFrameMetrics {
-            spectrum,
-            spectrum_db,
-            active_bands: dsp.active_bands(),
-            rms,
-            peak,
-            bass_energy,
-            spectral_flux,
-            beat_counter,
-            beat_strength,
-            estimated_bpm,
-            vocal_presence,
-            vocal_onset,
-            sample_rate: sr as f32,
-        }
+    // Seek once, then read continuously across the preroll and the exported clip.
+    let warmup = clock.warmup_start();
+    let first_sample = clock.sample_at(warmup);
+    if first_sample > 0 {
+        reader
+            .seek(first_sample, || false)
+            .unwrap_or_else(|e| panic!("Failed to seek audio: {e}"));
+    }
+    let mut analysis = audio::Analysis::new(track.sample_rate, dsp_cfg);
+    let mut step_audio_frame = |frame: i64| {
+        let count = clock.sample_at(frame + 1) - clock.sample_at(frame);
+        analysis
+            .step(count, |dst| reader.read(dst, || false))
+            .unwrap_or_else(|e| panic!("Failed to decode audio at frame {frame}: {e}"))
     };
-
-    for wf in 0..warmup_frames {
-        let t_sec = warmup_start + wf as f64 / fps as f64;
-        let m = step_audio_frame(
-            t_sec,
-            &mut dsp,
-            &mut beat_det,
-            &mut vocal_det,
-            &mut mono_buf,
-        );
-        scene.update(dt, &m, None, Some((t_sec / duration_secs.max(1.0)) as f32));
+    let progress = |time: f64| {
+        let duration = track.duration_sec();
+        (duration > 0.).then(|| (time / duration).clamp(0., 1.) as f32)
+    };
+    for frame in warmup..0 {
+        let t_sec = clock.time_at(frame);
+        let metrics = step_audio_frame(frame);
+        if args.sleeping {
+            scene.time = t_sec as f32 - dt;
+        }
+        scene.update(dt, &metrics, None, progress(t_sec));
     }
 
     // 7. Spawn FFmpeg VAAPI 10-bit HDR10 HEVC + Lossless FLAC MKV encoder
@@ -963,8 +940,10 @@ pub fn run_export(args: ExportArgs) {
     }
     let size_arg = format!("{w}x{h}");
     let fps_arg = fps.to_string();
-    let start_arg = format!("{:.3}", args.start_sec);
-    let dur_arg = format!("{:.3}", args.duration_sec);
+    // Mux exactly the samples covered by the rounded video frame count.
+    let samples = clock.sample_at(total_frames) - clock.sample_at(0);
+    let start_arg = format!("{:.9}", clock.time_at(0));
+    let dur_arg = format!("{:.9}", samples as f64 / f64::from(track.sample_rate));
     let bv_arg = format!("{}M", args.bitrate_mbps);
     let maxrate_arg = format!("{}M", args.bitrate_mbps + 6);
 
@@ -1021,7 +1000,7 @@ pub fn run_export(args: ExportArgs) {
             "-c:a",
             "flac",
             "-af",
-            &format!("apad=whole_dur={:.3}", args.duration_sec),
+            &format!("atrim=end_sample={samples},apad=whole_len={samples}"),
             "-compression_level",
             "8",
             "-f",
@@ -1033,7 +1012,7 @@ pub fn run_export(args: ExportArgs) {
         .expect("Failed to spawn ffmpeg");
     let mut ff_stdin = ffmpeg.stdin.take().expect("ffmpeg stdin missing");
 
-    // 8. Main Deterministic 60fps 4K/1080p HDR10 Frame Loop
+    // 8. Advance by the requested frame interval regardless of encoder throughput.
     let ppp = (w as f32 / 1920.0).max(1.0);
     let logical_w = w as f32 / ppp;
     let logical_h = h as f32 / ppp;
@@ -1042,23 +1021,15 @@ pub fn run_export(args: ExportArgs) {
 
     for frame_i in 0..total_frames {
         let local_t = frame_i as f64 / fps as f64;
-        let t_sec = args.start_sec + local_t;
+        let t_sec = clock.time_at(frame_i);
         let frac = (frame_i as f32 / total_frames.max(1) as f32).clamp(0.0, 1.0);
 
-        let metrics = step_audio_frame(
-            t_sec,
-            &mut dsp,
-            &mut beat_det,
-            &mut vocal_det,
-            &mut mono_buf,
-        );
+        let metrics = step_audio_frame(frame_i);
+        if args.sleeping {
+            scene.time = t_sec as f32 - dt;
+        }
         let lyric_phrase = lyrics.active_phrase_at(t_sec);
-        scene.update(
-            dt,
-            &metrics,
-            lyric_phrase,
-            Some((t_sec / duration_secs.max(1.0)) as f32),
-        );
+        scene.update(dt, &metrics, lyric_phrase, progress(t_sec));
 
         // Update Camera & Billboard instances
         let cam_u = CameraUniform::from_scene(&scene, aspect);
@@ -1077,48 +1048,66 @@ pub fn run_export(args: ExportArgs) {
             let t = ((x - e0) / (e1 - e0).max(1e-5)).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
-        let (sun_deg, empty_mix, train_op, sky_mix, sea_gain, sky_reveal, train_speed, moon_vis) = if args.full_finale {
-            let t = local_t as f32;
-            // 0.0..1.8s: Pure Obsidian Black intro (ONLY UI Hero Card + emerging 3D Light-Sea!)
-            // 1.8..5.5s: Opening rail sound kicks in -> train carriage, Renko/Maribel & twilight vista reveal!
-            let intro_reveal = smoothstep(1.8, 5.6, t);
-            // Physical train velocity synced to FLAC rail sound:
-            //   accelerates smoothly 1.5s..7.0s, cruises 7.0s..280.0s, brakes to station stop 280.0s..300.5s!
-            let accel = smoothstep(1.5, 7.0, t);
-            let decel = 1.0 - smoothstep(280.0, 300.5, t);
-            let speed = accel * decel;
+        let (sun_deg, empty_mix, train_op, sky_mix, sea_gain, sky_reveal, train_speed, moon_vis) =
+            if args.sleeping {
+                let t = t_sec as f32;
+                let gain = smoothstep(0.0, 2.0, t) * (1.0 - smoothstep(414.0, 428.0, t));
+                (-24.0, 0.0, 0.0, 0.0, gain, 0.0, 0.0, 0.0)
+            } else if args.full_finale {
+                let t = local_t as f32;
+                // 0.0..1.8s: Pure Obsidian Black intro (ONLY UI Hero Card + emerging 3D Light-Sea!)
+                // 1.8..5.5s: Opening rail sound kicks in -> train carriage, Renko/Maribel & twilight vista reveal!
+                let intro_reveal = smoothstep(1.8, 5.6, t);
+                // Physical train velocity synced to FLAC rail sound:
+                //   accelerates smoothly 1.5s..7.0s, cruises 7.0s..280.0s, brakes to station stop 280.0s..300.5s!
+                let accel = smoothstep(1.5, 7.0, t);
+                let decel = 1.0 - smoothstep(280.0, 300.5, t);
+                let speed = accel * decel;
 
-            let sun = if t < 45.0 {
-                -1.5 + (-8.0 - (-1.5)) * (t / 45.0)
-            } else if t < 150.0 {
-                -8.0 + (-21.0 - (-8.0)) * ((t - 45.0) / 105.0)
+                let sun = if t < 45.0 {
+                    -1.5 + (-8.0 - (-1.5)) * (t / 45.0)
+                } else if t < 150.0 {
+                    -8.0 + (-21.0 - (-8.0)) * ((t - 45.0) / 105.0)
+                } else {
+                    -21.0 - 4.0 * ((t - 150.0) / 160.0).clamp(0.0, 1.0)
+                };
+                let sk_mix = smoothstep(65.0, 150.0, t);
+                let emp_smooth = smoothstep(262.0, 292.0, t);
+                let epilogue_fade = 1.0 - smoothstep(299.0, 306.5, t);
+                let tr_op = args.train_opacity * intro_reveal * epilogue_fade;
+                // 3D Light-Sea emerges softly from t=0.4s even during pure black intro, then dims for Epilogue
+                let sea_intro = smoothstep(0.4, 3.2, t);
+                let sg = 1.12 * sea_intro * (0.18 + 0.82 * epilogue_fade);
+                // Fade moon cleanly before Yukari Staff Epilogue so it never overlaps credits text!
+                let m_vis = intro_reveal * (1.0 - smoothstep(298.0, 303.5, t));
+                (
+                    sun,
+                    emp_smooth,
+                    tr_op,
+                    sk_mix,
+                    sg,
+                    intro_reveal * (0.25 + 0.75 * epilogue_fade),
+                    speed,
+                    m_vis,
+                )
             } else {
-                -21.0 - 4.0 * ((t - 150.0) / 160.0).clamp(0.0, 1.0)
+                let sun = args.sun_start_deg + (args.sun_end_deg - args.sun_start_deg) * frac;
+                let emp = args.empty_start + (args.empty_end - args.empty_start) * frac;
+                (
+                    sun,
+                    emp,
+                    args.train_opacity,
+                    args.skyline_mix,
+                    1.10,
+                    1.0,
+                    1.0,
+                    1.0,
+                )
             };
-            let sk_mix = smoothstep(65.0, 150.0, t);
-            let emp_smooth = smoothstep(262.0, 292.0, t);
-            let epilogue_fade = 1.0 - smoothstep(299.0, 306.5, t);
-            let tr_op = args.train_opacity * intro_reveal * epilogue_fade;
-            // 3D Light-Sea emerges softly from t=0.4s even during pure black intro, then dims for Epilogue
-            let sea_intro = smoothstep(0.4, 3.2, t);
-            let sg = 1.12 * sea_intro * (0.18 + 0.82 * epilogue_fade);
-            // Fade moon cleanly before Yukari Staff Epilogue so it never overlaps credits text!
-            let m_vis = intro_reveal * (1.0 - smoothstep(298.0, 303.5, t));
-            (sun, emp_smooth, tr_op, sk_mix, sg, intro_reveal * (0.25 + 0.75 * epilogue_fade), speed, m_vis)
-        } else {
-            let sun = args.sun_start_deg + (args.sun_end_deg - args.sun_start_deg) * frac;
-            let emp = args.empty_start + (args.empty_end - args.empty_start) * frac;
-            (sun, emp, args.train_opacity, args.skyline_mix, 1.10, 1.0, 1.0, 1.0)
-        };
         scroll_phase += train_speed * 0.022 * dt;
 
         let hifuu_u = HifuuUniforms {
-            u0: [
-                local_t as f32,
-                sun_deg.to_radians(),
-                train_op,
-                empty_mix,
-            ],
+            u0: [local_t as f32, sun_deg.to_radians(), train_op, empty_mix],
             u1: [
                 scene.effective_bloom(),
                 scene.config.brightness_gain,
@@ -1130,20 +1119,22 @@ pub fn run_export(args: ExportArgs) {
         };
         queue.write_buffer(&hifuu_uniform_buf, 0, bytemuck::bytes_of(&hifuu_u));
 
-        // Build 4K egui overlay (Opening Booklet Track Card + Bilingual AMLL Lyrics)
+        // Build egui overlay (Opening Booklet Track Card + Bilingual AMLL Lyrics)
         let raw_input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(logical_w, logical_h))),
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(logical_w, logical_h),
+            )),
             time: Some(local_t),
             ..Default::default()
         };
         let full_output = egui_ctx.run(raw_input, |ctx| {
+            if args.sleeping {
+                return;
+            }
             // Smooth intro showcase card (0.3s -> 4.6s) then compact corner info badge
-            let first_lyric_t = lyrics
-                .lines
-                .first()
-                .map(|l| l.time_sec)
-                .unwrap_or(999.0);
-            let show_hero = t_sec < (first_lyric_t - 0.8).max(args.start_sec + 3.2);
+            let first_lyric_t = lyrics.lines.first().map(|l| l.time_sec).unwrap_or(999.0);
+            let show_hero = t_sec < (first_lyric_t - 0.8).max(clock.time_at(0) + 3.2);
             let hero_alpha = if show_hero {
                 ((local_t as f32 - 0.25) / 0.85).clamp(0.0, 1.0)
             } else {
@@ -1168,10 +1159,8 @@ pub fn run_export(args: ExportArgs) {
                 if let Some(ref arc_t) = rail_arcs_tex {
                     let arc_w = 1040.0;
                     let arc_h = arc_w * (302.0 / 2400.0);
-                    let arect = Rect::from_center_size(
-                        Pos2::new(cx, cy + 124.0),
-                        Vec2::new(arc_w, arc_h),
-                    );
+                    let arect =
+                        Rect::from_center_size(Pos2::new(cx, cy + 124.0), Vec2::new(arc_w, arc_h));
                     painter.image(
                         arc_t.id(),
                         arect,
@@ -1220,10 +1209,8 @@ pub fn run_export(args: ExportArgs) {
                 );
                 // Delicate Kairo Gold Gear-Note Emblem beside the opening card
                 if let Some(ref em_t) = emblem_tex {
-                    let erect = Rect::from_center_size(
-                        Pos2::new(cx, cy - 118.0),
-                        Vec2::splat(42.0),
-                    );
+                    let erect =
+                        Rect::from_center_size(Pos2::new(cx, cy - 118.0), Vec2::splat(42.0));
                     painter.image(
                         em_t.id(),
                         erect,
@@ -1239,7 +1226,8 @@ pub fn run_export(args: ExportArgs) {
             } else {
                 1.0
             };
-            let badge_alpha = (1.0 - hero_alpha) * ((local_t as f32 - 0.5) / 1.0).clamp(0.0, 1.0) * epilogue_hide;
+            let badge_alpha =
+                (1.0 - hero_alpha) * ((local_t as f32 - 0.5) / 1.0).clamp(0.0, 1.0) * epilogue_hide;
             if badge_alpha > 0.01 {
                 let a = badge_alpha * 0.86;
                 let bx = 128.0;
@@ -1301,15 +1289,18 @@ pub fn run_export(args: ExportArgs) {
                     let cx = logical_w * 0.5;
                     let cy = logical_h * 0.5;
                     let c_gold = Color32::from_rgba_unmultiplied(232, 198, 138, (a * 245.0) as u8);
-                    let c_gold_soft = Color32::from_rgba_unmultiplied(212, 182, 128, (a * 165.0) as u8);
-                    let c_gold_line = Color32::from_rgba_unmultiplied(218, 186, 128, (a * 88.0) as u8);
+                    let c_gold_soft =
+                        Color32::from_rgba_unmultiplied(212, 182, 128, (a * 165.0) as u8);
+                    let c_gold_line =
+                        Color32::from_rgba_unmultiplied(218, 186, 128, (a * 88.0) as u8);
                     let c_ivory = Color32::from_rgba_unmultiplied(244, 239, 230, (a * 240.0) as u8);
                     let c_role = Color32::from_rgba_unmultiplied(176, 168, 158, (a * 190.0) as u8);
 
                     // Left Zone: Kairo Emblem hovering delicately above Yukari on the Railroad Tracks
                     let lx = cx - 355.0;
                     if let Some(ref em) = emblem_tex {
-                        let erect = Rect::from_center_size(Pos2::new(lx, cy - 270.0), Vec2::splat(36.0));
+                        let erect =
+                            Rect::from_center_size(Pos2::new(lx, cy - 270.0), Vec2::splat(36.0));
                         painter.image(
                             em.id(),
                             erect,
@@ -1318,7 +1309,8 @@ pub fn run_export(args: ExportArgs) {
                         );
                     }
                     if let Some(ref yk) = yukari_tex {
-                        let yrect = Rect::from_center_size(Pos2::new(lx, cy + 20.0), Vec2::splat(490.0));
+                        let yrect =
+                            Rect::from_center_size(Pos2::new(lx, cy + 20.0), Vec2::splat(490.0));
                         painter.image(
                             yk.id(),
                             yrect,
@@ -1370,7 +1362,10 @@ pub fn run_export(args: ExportArgs) {
                     if let Some(ref arc_t) = rail_arcs_tex {
                         let arc_w = 560.0;
                         let arc_h = arc_w * (302.0 / 2400.0);
-                        let arect = Rect::from_min_size(Pos2::new(rx - 18.0, y - 10.0), Vec2::new(arc_w, arc_h));
+                        let arect = Rect::from_min_size(
+                            Pos2::new(rx - 18.0, y - 10.0),
+                            Vec2::new(arc_w, arc_h),
+                        );
                         painter.image(
                             arc_t.id(),
                             arect,
@@ -1472,9 +1467,21 @@ pub fn run_export(args: ExportArgs) {
             label: Some("Offline HDR10 Frame Encoder"),
         });
 
-        egui_renderer.update_buffers(&device, &queue, &mut encoder, &clipped_primitives, &screen_desc);
+        egui_renderer.update_buffers(
+            &device,
+            &queue,
+            &mut encoder,
+            &clipped_primitives,
+            &screen_desc,
+        );
 
-        // Pass 1: Render 3D Light-Sea (Grid + Billboards) into 4K HDR Scene
+        let clear = if args.sleeping {
+            let [r, g, b, a] = scene.background_rgba();
+            wgpu::Color { r, g, b, a }
+        } else {
+            wgpu::Color::TRANSPARENT
+        };
+        // Pass 1: Render 3D Light-Sea (Grid + Billboards) into HDR Scene
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("3D Light-Sea HDR"),
@@ -1482,7 +1489,7 @@ pub fn run_export(args: ExportArgs) {
                     view: &hdr_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1497,7 +1504,7 @@ pub fn run_export(args: ExportArgs) {
                 rp.set_pipeline(&billboard_pipeline);
                 rp.set_bind_group(0, &camera_bg, &[]);
                 rp.set_vertex_buffer(0, dot_instance_buffer.slice(..));
-                rp.draw(0..4, 0..dot_count as u32);
+                rp.draw(BILLBOARD_VERTICES, 0..dot_count as u32);
             }
         }
 
@@ -1541,10 +1548,10 @@ pub fn run_export(args: ExportArgs) {
             rp.draw(0..3, 0..1);
         }
 
-        // Pass 3: Render 4K egui UI overlay (Lyrics + Booklet Card)
+        // Pass 3: Render egui UI overlay (Lyrics + Booklet Card)
         {
             let rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("4K UI Overlay"),
+                label: Some("UI Overlay"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &ui_overlay_view,
                     resolve_target: None,
@@ -1577,8 +1584,12 @@ pub fn run_export(args: ExportArgs) {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            rp.set_pipeline(&hifuu_pipeline);
-            rp.set_bind_group(0, &hifuu_bg, &[]);
+            if let Some(pass) = &live {
+                pass.bind(&queue, &mut rp, &scene, w, h, sea_gain);
+            } else {
+                rp.set_pipeline(&hifuu_pipeline);
+                rp.set_bind_group(0, &hifuu_bg, &[]);
+            }
             rp.draw(0..3, 0..1);
         }
 
@@ -1595,30 +1606,15 @@ pub fn run_export(args: ExportArgs) {
             cp.dispatch_workgroups(wg_x, wg_y, 1);
         }
 
-        encoder.copy_buffer_to_buffer(&p010_gpu_buf, 0, &p010_staging, 0, p010_bytes);
-        queue.submit(Some(encoder.finish()));
-
-        // Read back 24.8 MB `p010le` frame and pipe straight to FFmpeg VAAPI
-        let slice = p010_staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        device.poll(wgpu::Maintain::Wait);
-        rx.recv().unwrap().expect("Failed to map P010 staging buffer");
-        {
-            let data = slice.get_mapped_range();
-            ff_stdin
-                .write_all(&data)
-                .expect("Failed writing frame to ffmpeg stdin");
-        }
-        p010_staging.unmap();
+        readback
+            .submit(encoder, &mut ff_stdin)
+            .expect("Failed to read back P010 frame or write to FFmpeg");
 
         for id in &full_output.textures_delta.free {
             egui_renderer.free_texture(id);
         }
 
-        if (frame_i + 1) % (fps as u64 * 5) == 0 || frame_i + 1 == total_frames {
+        if (frame_i + 1) % (i64::from(fps) * 5) == 0 || frame_i + 1 == total_frames {
             let elapsed = t_wall_start.elapsed().as_secs_f64();
             let cur_fps = (frame_i + 1) as f64 / elapsed.max(0.01);
             println!(
@@ -1632,13 +1628,16 @@ pub fn run_export(args: ExportArgs) {
         }
     }
 
+    readback
+        .finish(&mut ff_stdin)
+        .expect("Failed to deliver final P010 frame");
     drop(ff_stdin);
     let status = ffmpeg.wait().expect("Failed waiting for ffmpeg");
     if !status.success() {
         panic!("ffmpeg exited with status {status}");
     }
     println!(
-        "[Done] Exported 4K HDR10 MKV to {} in {:.1}s!",
+        "[Done] Exported {w}x{h} HDR10 MKV to {} in {:.1}s!",
         args.output.display(),
         t_wall_start.elapsed().as_secs_f64()
     );

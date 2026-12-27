@@ -1,5 +1,9 @@
 pub mod camera;
+#[cfg(feature = "kairo")]
+pub(crate) mod kairo;
 pub mod palette;
+#[cfg(feature = "kairo")]
+pub(crate) mod sleeping;
 pub mod sparks;
 
 use std::f32::consts::TAU;
@@ -12,8 +16,8 @@ use crate::dsp::{AudioFrameMetrics, MAX_BANDS, NUM_BANDS};
 use crate::streaming::color_extract::{SCAN_GRID_H, SCAN_GRID_W};
 use crate::streaming::CoverAtmosphere;
 use camera::CameraDirector;
-pub use palette::{ColorPalette, OutputColorMode};
 use palette::{shift_rgb_hue, smoothstep_f32, HueRotator};
+pub use palette::{ColorPalette, OutputColorMode};
 use sparks::SparkSystem;
 
 /// Per-instance GPU data for precision HDR billboard orbs & soft vertical light shafts.
@@ -22,9 +26,10 @@ use sparks::SparkSystem;
 pub struct BillboardDot {
     /// World XYZ center + billboard radius (or half-width for vertical beams) in `w`.
     pub pos_radius: [f32; 4],
-    /// Linear HDR RGB color + brightness intensity in `w`.
+    /// sRGB palette color, decoded in the fragment shader. `w` scales intensity.
     pub color_alpha: [f32; 4],
-    /// `x = 1.0` for circular crisp orb, `x > 1.5` for vertical light beam of height `x`.
+    /// `x` is beam height (> 1.5), `y > 1.5` marks aurora, `z < -0.5` is a reflection,
+    /// and `w` carries spectral activity for orb saturation.
     pub shape: [f32; 4],
 }
 
@@ -70,16 +75,16 @@ impl SmoothingModel {
 /// 3D wave propagation physics engine across the dot field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WavePhysicsMode {
-    /// True 2D damped elastic wave equation PDE (`h'' = c²∇²h - γh' - k₀h`), sub-stepped at ≥240 Hz.
+    /// Damped 2D wave equation. The substep count depends on frame time and wave speed.
     ElasticWavePde,
-    /// Continuous sub-frame Catmull-Rom cubic Hermite wave advection (zero stepping at any FPS).
+    /// Catmull-Rom interpolation across rows of the advected field.
     ContinuousCubicAdvection,
 }
 
 impl WavePhysicsMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::ElasticWavePde => "2D Elastic Wave PDE (240Hz Substep)",
+            Self::ElasticWavePde => "2D Elastic Wave PDE (Adaptive Substeps)",
             Self::ContinuousCubicAdvection => "Continuous Cubic Advection (C1)",
         }
     }
@@ -200,7 +205,11 @@ impl Default for VisualConfig {
             show_translation: true,
             lyric_offset_sec: 0.0,
             audio_sync_delay_ms: 0.0,
-            input_latency_comp_ms: if cfg!(target_os = "android") { 30.0 } else { 12.0 },
+            input_latency_comp_ms: if cfg!(target_os = "android") {
+                30.0
+            } else {
+                12.0
+            },
             glass_blur_radius: 4.0,
             glass_opacity: 0.98,
             glass_frost_gain: 0.29,
@@ -221,12 +230,7 @@ pub(crate) const CELL_X: f32 = 0.70;
 pub(crate) const CELL_Z: f32 = 0.70;
 pub(crate) const HORIZON_ROW_Z: i32 = -34; // z = -23.80 (exact multiple of CELL_Z!)
 
-/// Manages `MusicDotOldHeights`, 240Hz-substepped 2D wave PDE / continuous cubic advection,
-/// crest spark particles, additive glowing billboard dots, and `CameraSequencer`.
-/// Unified optical-sea interaction & critically-damped camera gimbal bias layer.
-/// Couples UI state, 4/4 calibration beats, idle parameter plucks, track sweeps,
-/// sonar listening pulses, and DSP band focus directly into the 3D wave field and
-/// autonomous camera director without disturbing real music playback or manual orbit.
+/// UI impulses and camera bias are layered onto the visual field only.
 struct SeaInteractionState {
     // 1. Calibration 4/4 beat wave & tap confirmation echo
     cal_wave_amp: f32,
@@ -242,9 +246,9 @@ struct SeaInteractionState {
     // 5. Idle deep-sea breathing blend (`0.0` = active music, `1.0` = calm idle tide)
     idle_blend: f32,
     // 6. Continuous UI context targets
-    drawer_shift_target: f32,    // 0..1 when right-side desktop/landscape drawer is open
+    drawer_shift_target: f32, // 0..1 when right-side desktop/landscape drawer is open
     preview_elevate_target: f32, // 0..1 when viewing WavePhysics / DspEngine / AudioSync
-    zen_zoom_target: f32,        // 0..1 when in Zen mode
+    zen_zoom_target: f32,     // 0..1 when in Zen mode
     inspected_band_u: Option<f32>,
     // 7. Critically-damped camera bias springs (zero overshoot!)
     yaw_bias: f32,
@@ -302,6 +306,10 @@ pub struct VisualizerScene {
 
     // Continuous cubic advection history buffer (pre-smoothed to FIELD_COLS for O(1) per-dot lookup!)
     wave_rows: Vec<[f32; FIELD_COLS]>,
+    #[cfg(feature = "kairo")]
+    pub(crate) chapter: Option<&'static kairo::Chapter>,
+    #[cfg(feature = "kairo")]
+    pub(crate) sleeping: Option<Box<sleeping::Score>>,
     prev_driver: [f32; FIELD_COLS],
     wave_shift_accum: f32,
     // Ring/helix mode history (native band space)
@@ -360,6 +368,10 @@ impl VisualizerScene {
             smoothed: [0.0; MAX_BANDS],
             velocities: [0.0; MAX_BANDS],
             wave_rows: vec![[0.0; FIELD_COLS]; WAVE_HISTORY_ROWS],
+            #[cfg(feature = "kairo")]
+            chapter: None,
+            #[cfg(feature = "kairo")]
+            sleeping: None,
             prev_driver: [0.0; FIELD_COLS],
             wave_shift_accum: 0.0,
             band_history: vec![[0.0; MAX_BANDS]; 32],
@@ -425,7 +437,7 @@ impl VisualizerScene {
         let u_hue = ((seed & 0xFFFF) as f32) / 65535.0; // 0..1
         let u_rot = (((seed >> 16) & 0xFFFF) as f32) / 65535.0; // 0..1
         let u_sat = (((seed >> 32) & 0xFFFF) as f32) / 65535.0; // 0..1
-        // ±0.085 hue shift (±30°): unmistakably fresh mood while staying faithful to the album!
+                                                                // ±0.085 hue shift (±30°): unmistakably fresh mood while staying faithful to the album!
         self.track_hue_target = (u_hue * 2.0 - 1.0) * 0.085;
         // Rotate starting chord to a fresh quadrant of the cover
         self.track_rot_target = u_rot * TAU;
@@ -435,6 +447,14 @@ impl VisualizerScene {
         // Clear previous track's smoothed BPM & director lyric/emotion state
         self.smoothed_bpm = 120.0;
         self.director.on_track_changed();
+    }
+
+    /// A newly selected audio source can already have an arbitrary beat count.
+    /// Start listening for the next edge without replaying that source's history.
+    pub(crate) fn reset_beat_baseline(&mut self, counter: u64) {
+        self.last_beat_counter = counter;
+        self.beat_pulse = 0.0;
+        self.beat_vel = 0.0;
     }
 
     /// Gently rotate the cover color-chord angle & subtle hue drift during long instrumental interludes.
@@ -448,7 +468,11 @@ impl VisualizerScene {
     pub fn trigger_climax_color_surge(&mut self) {
         self.climax_boost = 1.0;
         self.track_rot_target = (self.track_rot_target + 1.95) % TAU;
-        let dir = if self.track_hue_target >= 0.0 { 1.0 } else { -1.0 };
+        let dir = if self.track_hue_target >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
         self.track_hue_target = (self.track_hue_target + dir * 0.045).clamp(-0.11, 0.11);
     }
 
@@ -459,6 +483,10 @@ impl VisualizerScene {
     }
 
     pub fn background_rgba(&self) -> [f64; 4] {
+        #[cfg(feature = "kairo")]
+        if let Some(page) = self.chapter {
+            return page.background();
+        }
         if self.config.palette == ColorPalette::CoverAuto {
             self.cover_bg_cur
         } else {
@@ -469,6 +497,10 @@ impl VisualizerScene {
     /// Calm atmosphere-only 3-stop sky canopy palette (derived from cover shadow/atmosphere stops,
     /// deliberately keeping the vivid subject color `stops[1]` exclusive to the 3D wave & lasers!).
     pub fn ambient_sky_stops(&self) -> ([[f32; 3]; 3], f32) {
+        #[cfg(feature = "kairo")]
+        if let Some(page) = self.chapter {
+            return (page.window, self.loudness_env);
+        }
         let (s0, s2) = if self.config.palette == ColorPalette::CoverAuto {
             (self.cover_stops_cur[0], self.cover_stops_cur[2])
         } else {
@@ -559,6 +591,22 @@ impl VisualizerScene {
         self.interaction.zoom_impulse = 0.028;
     }
 
+    #[cfg(feature = "kairo")]
+    pub(crate) fn sync_score(&mut self, t: f32, dt: f32) {
+        if !(-0.12..=0.65).contains(&(t - self.time)) {
+            if let Some(score) = self.sleeping.as_mut() {
+                score.clear_history();
+            }
+            self.wave_rows.fill([0.0; FIELD_COLS]);
+            self.prev_driver.fill(0.0);
+            self.smoothed.fill(0.0);
+            self.velocities.fill(0.0);
+            self.wave_shift_accum = 0.0;
+            self.sparks = SparkSystem::new();
+        }
+        self.time = t - dt.clamp(1e-4, 0.05);
+    }
+
     pub fn update(
         &mut self,
         dt: f32,
@@ -571,7 +619,6 @@ impl VisualizerScene {
         self.active_bands = metrics.active_bands.clamp(12, MAX_BANDS);
 
         // 1. Update `MusicDotOldHeights` with C1 dual-rate critically-damped spring (or asymmetric exp)
-        // Adapted for high-density 193×96 grid: fast transient attack & crisp zero-overhang release!
         let attack_alpha = 1.0 - (-dt / self.config.attack_tau.max(0.002)).exp();
         let decay_alpha = 1.0 - (-dt / self.config.decay_tau.max(0.004)).exp();
         let omega_attack = 2.8 / self.config.attack_tau.max(0.004);
@@ -608,13 +655,12 @@ impl VisualizerScene {
             }
         }
 
-        // 2a. Precompute spatially-smoothed 193-column horizon driver with smooth edge suppression
-        // (left/right wings with no spectrum info smoothly taper down to 0!)
+        // Taper both edges of the spectrum to zero before driving the horizon.
         let n_bands = self.active_bands.clamp(12, MAX_BANDS);
         let band_min = 4.0_f32;
         let band_max = (n_bands as f32 - 4.0).max(band_min + 12.0);
         let mut driver = [0.0_f32; FIELD_COLS];
-        for c in 0..FIELD_COLS {
+        for (c, amplitude) in driver.iter_mut().enumerate() {
             let u = c as f32 / (FIELD_COLS - 1) as f32;
             // Smooth Tukey-like raised-cosine taper on far-left & far-right wings
             let edge_l = smoothstep_f32(0.04, 0.18, u);
@@ -625,7 +671,7 @@ impl VisualizerScene {
             let raw = self.sample_smooth_band(&self.smoothed, band_pos);
             // Suppress noise floor & silent outer bands cleanly
             let gated = if raw < 0.025 { 0.0 } else { raw };
-            driver[c] = gated * edge_win;
+            *amplitude = gated * edge_win;
         }
 
         // 2b. Step unified optical-sea interactions (idle deep-sea tide, 4/4 calibration waves,
@@ -656,7 +702,7 @@ impl VisualizerScene {
         let sonar_p = self.interaction.sonar_prog;
         let band_u = self.interaction.inspected_band_u;
 
-        for c in 0..FIELD_COLS {
+        for (c, amplitude) in driver.iter_mut().enumerate() {
             let u = c as f32 / (FIELD_COLS - 1) as f32;
             let edge_win = smoothstep_f32(0.04, 0.18, u) * smoothstep_f32(0.04, 0.18, 1.0 - u);
             let mut add = 0.0_f32;
@@ -685,7 +731,11 @@ impl VisualizerScene {
             }
             // Directional track-switch breeze wave
             if sweep_p < 0.995 {
-                let head = if sweep_dir > 0.0 { 1.0 - sweep_p } else { sweep_p };
+                let head = if sweep_dir > 0.0 {
+                    1.0 - sweep_p
+                } else {
+                    sweep_p
+                };
                 let d = (u - head) / 0.085;
                 let env = (sweep_p * std::f32::consts::PI).sin();
                 add += 0.32 * env * (-d * d).exp();
@@ -704,7 +754,7 @@ impl VisualizerScene {
             }
 
             if add > 0.0 {
-                driver[c] = (driver[c] + add * edge_win).min(1.05);
+                *amplitude = (*amplitude + add * edge_win).min(1.05);
             }
         }
 
@@ -736,10 +786,16 @@ impl VisualizerScene {
 
         // Smooth BPM & instantaneous loudness envelope for reactive Bloom and BPM-coupled wave speed
         let bpm_alpha = 1.0 - (-dt * 1.6).exp();
-        self.smoothed_bpm += (metrics.estimated_bpm.clamp(70.0, 185.0) - self.smoothed_bpm) * bpm_alpha;
+        self.smoothed_bpm +=
+            (metrics.estimated_bpm.clamp(70.0, 185.0) - self.smoothed_bpm) * bpm_alpha;
 
-        let inst_loudness = (metrics.rms * 2.4 + metrics.peak * 0.45 + self.beat_pulse * 0.30).clamp(0.0, 1.6);
-        let loud_tau = if inst_loudness >= self.loudness_env { 0.018 } else { 0.105 };
+        let inst_loudness =
+            (metrics.rms * 2.4 + metrics.peak * 0.45 + self.beat_pulse * 0.30).clamp(0.0, 1.6);
+        let loud_tau = if inst_loudness >= self.loudness_env {
+            0.018
+        } else {
+            0.105
+        };
         let loud_alpha = 1.0 - (-dt / loud_tau).exp();
         self.loudness_env += (inst_loudness - self.loudness_env) * loud_alpha;
 
@@ -754,6 +810,10 @@ impl VisualizerScene {
                 self.wave_rows[r] = self.wave_rows[r - 1];
             }
             self.wave_rows[0] = driver;
+            #[cfg(feature = "kairo")]
+            if let Some(score) = &mut self.sleeping {
+                score.push(self.time - self.wave_shift_accum, &driver, n_bands);
+            }
 
             for r in (1..self.band_history.len()).rev() {
                 self.band_history[r] = self.band_history[r - 1];
@@ -761,12 +821,15 @@ impl VisualizerScene {
             self.band_history[0] = self.smoothed;
         }
 
-        // 2b. Step 2D Damped Elastic Wave PDE ONLY when ElasticWavePde mode is active!
         if self.config.wave_physics == WavePhysicsMode::ElasticWavePde {
             self.step_wave_pde(dt, &driver);
         }
 
         // 3. Spring-damped beat recoil
+        // The detector may restart in place, e.g. when reopening a capture device.
+        if metrics.beat_counter < self.last_beat_counter {
+            self.reset_beat_baseline(metrics.beat_counter);
+        }
         let beat_triggered = metrics.beat_counter > self.last_beat_counter;
         if beat_triggered {
             self.beat_vel += 4.2 + 4.0 * metrics.beat_strength;
@@ -791,12 +854,18 @@ impl VisualizerScene {
             &driver,
             &self.prev_driver,
             metrics.spectral_flux,
-            if beat_triggered { metrics.beat_strength } else { 0.0 },
+            if beat_triggered {
+                metrics.beat_strength
+            } else {
+                0.0
+            },
             self.config.height_scale,
             self.config.palette,
             &self.cover_stops_cur,
             self.track_hue_cur,
             self.track_rot_cur,
+            #[cfg(feature = "kairo")]
+            self.chapter,
             |u, v| sample_scan_grid(scan_cur, u, v),
         );
         self.prev_driver = driver;
@@ -1028,9 +1097,7 @@ impl VisualizerScene {
         (((c3 * t + c2) * t + c1) * t + c0).clamp(0.0, 1.35)
     }
 
-    /// Spatial attenuation envelope across the 96-row horizon-to-foreground field:
-    /// Preserves a lush rolling foreground floor (~0.18 at depth_t=1) for strong wave-sea motion
-    /// while tapering cleanly from the horizon crest.
+    /// Attenuate from the horizon (depth 0) to the foreground (depth 1).
     #[inline]
     fn spatial_atten_at(&self, depth_t: f32) -> f32 {
         let is_pde = self.config.wave_physics == WavePhysicsMode::ElasticWavePde;
@@ -1127,8 +1194,6 @@ impl VisualizerScene {
 
         match self.config.layout {
             VisualLayout::Ac8HorizonField => {
-                // Streamlined 155 × 77 (= 11,935 wave dots, further -20% density)
-                // Exact integer-aligned to CELL_X = 0.70, CELL_Z = 0.70!
                 let advect_hz = (55.0 * self.effective_wave_speed()).clamp(12.0, 180.0);
                 let frac = (self.wave_shift_accum * advect_hz).clamp(0.0, 0.9999);
                 let is_pde = self.config.wave_physics == WavePhysicsMode::ElasticWavePde;
@@ -1145,19 +1210,22 @@ impl VisualizerScene {
                 let base_foundation = track_rotator.apply(self.cover_stops_cur[1]);
                 let focal_accent_base = track_rotator.apply(self.cover_stops_cur[2]);
                 // Contrasting "Vocal & Lead Instrument Pop" color: harmonious +48° hue shift from primary!
-                let vocal_pop_col = shift_rgb_hue(self.cover_stops_cur[1], self.track_hue_cur + 0.135);
+                let vocal_pop_col =
+                    shift_rgb_hue(self.cover_stops_cur[1], self.track_hue_cur + 0.135);
                 const ROTATE_PERIOD_SEC: f32 = 48.0;
                 let theta_horizon = self.time * (TAU / ROTATE_PERIOD_SEC) + self.track_rot_cur;
-                let (sin_h, cos_h) = theta_horizon.sin_cos();
+                let cover_reach = 0.44 + 0.04 * self.climax_boost;
+                let cover_saturation = self.track_sat_cur * (1.0 + 0.34 * self.climax_boost);
 
                 // Precompute Vocal / Lead Instrument Spectral Prominence per column:
                 // Detects sharp harmonic melodies (300 Hz - 4 kHz, u ∈ [0.28..0.74]) standing out
                 // above neighboring accompaniment so vocals & lead instruments pop with a vivid contrasting hue!
                 let mut col_vocal_pop = [0.0_f32; FIELD_COLS];
-                for c in 0..FIELD_COLS {
+                for (c, pop) in col_vocal_pop.iter_mut().enumerate() {
                     let u = c as f32 / (FIELD_COLS - 1) as f32;
                     // Presence bell peaking in vocal & lead-instrument register (~300Hz..4kHz)
-                    let presence_bell = smoothstep_f32(0.22, 0.36, u) * smoothstep_f32(0.82, 0.64, u);
+                    let presence_bell =
+                        smoothstep_f32(0.22, 0.36, u) * smoothstep_f32(0.82, 0.64, u);
                     if presence_bell > 0.01 {
                         let e_cur = self.wave_rows[0][c];
                         let lo = c.saturating_sub(8);
@@ -1168,7 +1236,7 @@ impl VisualizerScene {
                         }
                         let local_avg = sum / ((hi - lo + 1) as f32);
                         let prominence = (e_cur - local_avg * 1.05).max(0.0);
-                        col_vocal_pop[c] = (prominence * 2.8 * presence_bell).clamp(0.0, 0.72);
+                        *pop = (prominence * 2.8 * presence_bell).clamp(0.0, 0.72);
                     }
                 }
 
@@ -1178,33 +1246,14 @@ impl VisualizerScene {
                     col_u[c] = u;
                     col_edge_win[c] =
                         smoothstep_f32(0.04, 0.18, u) * smoothstep_f32(0.04, 0.18, 1.0 - u);
-                    let u_color = ((u - 0.16) / 0.68).clamp(0.0, 1.0);
-                    col_base_rgb[c] = if palette == ColorPalette::CoverAuto {
-                        let s = u_color * 2.0 - 1.0; // -1..+1 along rotating diameter
-                        let reach = 0.44 + 0.04 * self.climax_boost;
-                        let cu = 0.5 + reach * s * cos_h;
-                        let cv = 0.5 + reach * s * sin_h;
-                        let scan = self.sample_cover_scan(cu, cv);
-                        let raw = [
-                            base_foundation[0] * 0.16 + scan[0] * 0.84,
-                            base_foundation[1] * 0.16 + scan[1] * 0.84,
-                            base_foundation[2] * 0.16 + scan[2] * 0.84,
-                        ];
-                        // Apply per-track hue/saturation personality + post-interlude climax color surge!
-                        let shifted = track_rotator.apply(raw);
-                        let eff_sat = self.track_sat_cur * (1.0 + 0.34 * self.climax_boost);
-                        let luma = shifted[0] * 0.2126 + shifted[1] * 0.7152 + shifted[2] * 0.0722;
-                        [
-                            (luma + (shifted[0] - luma) * eff_sat).clamp(0.0, 1.35),
-                            (luma + (shifted[1] - luma) * eff_sat).clamp(0.0, 1.35),
-                            (luma + (shifted[2] - luma) * eff_sat).clamp(0.0, 1.35),
-                        ]
-                    } else {
-                        palette.sample_u_with_cover(u_color, c, 0.35, &self.cover_stops_cur)
-                    };
+                    if palette != ColorPalette::CoverAuto {
+                        let u_color = ((u - 0.16) / 0.68).clamp(0.0, 1.0);
+                        col_base_rgb[c] =
+                            palette.sample_u_with_cover(u_color, c, 0.35, &self.cover_stops_cur);
+                    }
                 }
 
-                // Collect horizon ridge heights & colors for exact 1.3x evenly-spaced laser pillars
+                // Pillars and reflections use the same height and color as the ridge.
                 let mut horizon_y = [0.0_f32; FIELD_COLS];
                 let mut horizon_e = [0.0_f32; FIELD_COLS];
                 let mut horizon_col = [[0.0_f32; 3]; FIELD_COLS];
@@ -1246,11 +1295,17 @@ impl VisualizerScene {
                             .max(0.02);
 
                         // Rotational Cover Sampling + Same-Album Track Hue Shift + Vocal/Lead Pop Highlight!
-                        let base = if palette == ColorPalette::CoverAuto {
+                        #[cfg(feature = "kairo")]
+                        let chapter_col = self.chapter.map(|page| page.color(e_wave));
+                        #[cfg(not(feature = "kairo"))]
+                        let chapter_col: Option<[f32; 3]> = None;
+                        let col = if let Some(c_col) = chapter_col {
+                            c_col
+                        } else if palette == ColorPalette::CoverAuto {
                             let u_color = ((u - 0.16) / 0.68).clamp(0.0, 1.0);
-                            let s = u_color * 2.0 - 1.0;
-                            let cu = 0.5 + 0.44 * s * row_cos;
-                            let cv = 0.5 + 0.44 * s * row_sin;
+                            let s = cover_reach * (u_color * 2.0 - 1.0);
+                            let cu = 0.5 + s * row_cos;
+                            let cv = 0.5 + s * row_sin;
                             let scan = track_rotator.apply(self.sample_cover_scan(cu, cv));
                             let accent_mix = (e_wave - 0.45).max(0.0) * 0.55;
                             let mut r_mix = base_foundation[0] * 0.20 + scan[0] * 0.80;
@@ -1262,11 +1317,13 @@ impl VisualizerScene {
 
                             // Vocal & lead instrument harmonic pop: contrasting hue blooms on prominent lead melodies!
                             let v_pop = col_vocal_pop[c] * (0.35 + 0.65 * (1.0 - depth_t));
-                            [
+                            let rgb = [
                                 r_mix + (vocal_pop_col[0] - r_mix) * v_pop,
                                 g_mix + (vocal_pop_col[1] - g_mix) * v_pop,
                                 b_mix + (vocal_pop_col[2] - b_mix) * v_pop,
-                            ]
+                            ];
+                            let luma = rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+                            rgb.map(|v| (luma + (v - luma) * cover_saturation).clamp(0.0, 1.35))
                         } else {
                             let b_col = col_base_rgb[c];
                             let v_pop = col_vocal_pop[c] * 0.45 * (1.0 - depth_t * 0.6);
@@ -1277,11 +1334,16 @@ impl VisualizerScene {
                                 b_col[2] + (pop_c[2] - b_col[2]) * v_pop,
                             ]
                         };
-                        let col = base;
+                        #[cfg(feature = "kairo")]
+                        let (x, y) = if let Some(score) = &self.sleeping {
+                            score.displace(r, frac, x, y, e_wave)
+                        } else {
+                            (x, y)
+                        };
 
-                        // Fine jewel-like pinpoint orb scaled for 193×96 high-density grid
                         let radius = 0.044 + 0.046 * e_wave + 0.020 * depth_t;
-                        let intensity = (0.28 + 1.05 * e_wave) * (0.76 + 0.24 * (1.0 - depth_t * 0.30));
+                        let intensity =
+                            (0.28 + 1.05 * e_wave) * (0.76 + 0.24 * (1.0 - depth_t * 0.30));
 
                         self.dots.push(BillboardDot {
                             pos_radius: [x, y, z, radius],
@@ -1330,13 +1392,11 @@ impl VisualizerScene {
                                 shape: [1.0, 1.0, 0.0, e_wave],
                             });
 
-                            // (Evenly-spaced 1.3x laser pillars are emitted right after the row loop!)
-
                             // Organic, ridge-hugging volumetric aurora curtain:
                             // Smoothly tapers to EXACT 0 at left & right wings (zero rectangular hard edges!)
                             // and rises organically from the undulating 3D mountain ridge!
-                            let aurora_edge = smoothstep_f32(0.05, 0.24, u)
-                                * smoothstep_f32(0.05, 0.24, 1.0 - u);
+                            let aurora_edge =
+                                smoothstep_f32(0.05, 0.24, u) * smoothstep_f32(0.05, 0.24, 1.0 - u);
                             if aurora_edge > 0.005 {
                                 // Multi-octave warped waves with zero floor -> genuine sparse drifting aurora plumes!
                                 let warp = (x * 0.07 + self.time * 0.12).sin() * 1.6;
@@ -1352,7 +1412,8 @@ impl VisualizerScene {
                                 let peak_gate = e_wave.powf(1.15);
                                 let base_y = (y * 0.28).max(0.0);
                                 // Height calibrated to 0.66
-                                let vol_height = ((y * 1.45 + 4.4 + self.loudness_env * 2.0) * 0.66
+                                let vol_height = ((y * 1.45 + 4.4 + self.loudness_env * 2.0)
+                                    * 0.66
                                     + flow_a * 0.65
                                     + flow_b * 0.32)
                                     * (0.25 + 0.75 * aurora_edge)
@@ -1371,8 +1432,7 @@ impl VisualizerScene {
                     }
                 }
 
-                // Emit exact 2:1 photon-aligned AC8 neon laser pillars (every 2nd column symmetric
-                // around center x = 0.0 -> 77 rods, zero interpolation drift!) + mirror reflections
+                // Place a pillar on every second column, symmetric about the center.
                 if self.config.show_ridge_filaments {
                     let z_h = HORIZON_ROW_Z as f32 * CELL_Z;
                     for c in 0..FIELD_COLS {
@@ -1442,8 +1502,7 @@ impl VisualizerScene {
                     for i in 0..n_bands {
                         let u = i as f32 / (n_bands - 1).max(1) as f32;
                         let e = self.band_history[row_idx][i];
-                        let theta =
-                            (i as f32 / n_bands as f32) * TAU - std::f32::consts::FRAC_PI_2;
+                        let theta = (i as f32 / n_bands as f32) * TAU - std::f32::consts::FRAC_PI_2;
                         let x = theta.cos() * ring_r;
                         let z = theta.sin() * ring_r - 4.0;
                         let h = 0.25 + e * h_scale * fade;
@@ -1516,10 +1575,15 @@ impl CameraUniform {
         let (vp, cam_pos, right, up) = scene.camera_basis(aspect);
         let rot = HueRotator::new(scene.track_hue_cur);
         let sample_wing = |u: f32, band: usize| -> [f32; 3] {
-            let raw = scene
-                .config
-                .palette
-                .sample_u_with_cover(u, band, 0.45, &scene.cover_stops_cur);
+            #[cfg(feature = "kairo")]
+            if let Some(page) = scene.chapter {
+                return page.color(u);
+            }
+            let raw =
+                scene
+                    .config
+                    .palette
+                    .sample_u_with_cover(u, band, 0.45, &scene.cover_stops_cur);
             if scene.config.palette == ColorPalette::CoverAuto {
                 rot.apply(raw)
             } else {
@@ -1530,7 +1594,7 @@ impl CameraUniform {
         let glow_mid = sample_wing(0.50, 64);
         let glow_right = sample_wing(0.88, 104);
         let z_horizon = HORIZON_ROW_Z as f32 * CELL_Z;
-        Self {
+        let camera = Self {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: Vec4::new(cam_pos.x, cam_pos.y, cam_pos.z, scene.director.focal_dist)
                 .to_array(),
@@ -1540,6 +1604,81 @@ impl CameraUniform {
             floor_glow: [glow_mid[0], glow_mid[1], glow_mid[2], scene.loudness_env],
             floor_glow_left: [glow_left[0], glow_left[1], glow_left[2], z_horizon],
             floor_glow_right: [glow_right[0], glow_right[1], glow_right[2], 0.0],
+        };
+        #[cfg(feature = "kairo")]
+        if let Some(score) = scene.sleeping.as_ref().filter(|s| s.camera) {
+            let mut camera = camera;
+            score.frame(
+                &mut camera,
+                scene.time,
+                aspect,
+                [
+                    scene.user_yaw_offset,
+                    scene.user_pitch_offset,
+                    scene.user_zoom_mul,
+                ],
+            );
+            return camera;
         }
+        camera
     }
+}
+
+#[test]
+fn beat_pulse_recovers_after_detector_restart() {
+    let mut scene = VisualizerScene::new();
+    let mut metrics = AudioFrameMetrics {
+        beat_counter: 100,
+        ..Default::default()
+    };
+    scene.update(1.0 / 180.0, &metrics, None, None);
+    scene.set_track_variation(1);
+    for count in [0, 1, 2, 3] {
+        metrics.beat_counter = count;
+        scene.update(1.0 / 180.0, &metrics, None, None);
+        assert_eq!(scene.beat_pulse() > 0.0, count > 0);
+    }
+    assert_eq!(scene.last_beat_counter, 3);
+}
+
+#[test]
+fn changing_source_does_not_replay_its_previous_beats() {
+    let mut scene = VisualizerScene::new();
+    scene.reset_beat_baseline(100);
+    let mut metrics = AudioFrameMetrics {
+        beat_counter: 100,
+        ..Default::default()
+    };
+    scene.update(1.0 / 180.0, &metrics, None, None);
+    assert_eq!(scene.beat_pulse(), 0.0);
+    metrics.beat_counter += 1;
+    scene.update(1.0 / 180.0, &metrics, None, None);
+    assert!(scene.beat_pulse() > 0.0);
+}
+
+#[test]
+fn cover_saturation_changes_billboards() {
+    let mut a = VisualizerScene::new();
+    let mut b = VisualizerScene::new();
+    let mut m = AudioFrameMetrics::default();
+    m.spectrum.fill(0.4);
+    for scene in [&mut a, &mut b] {
+        scene.config.palette = ColorPalette::CoverAuto;
+        scene.cover_scan_cur.fill([0.9, 0.2, 0.1]);
+    }
+    a.track_sat_cur = 0.90;
+    b.track_sat_cur = 1.20;
+    a.update(1.0 / 180.0, &m, None, None);
+    b.update(1.0 / 180.0, &m, None, None);
+    let changes = a
+        .dots
+        .iter()
+        .zip(&b.dots)
+        .filter(|(x, y)| x.color_alpha != y.color_alpha)
+        .count();
+    assert!(
+        changes > 0,
+        "saturation changed but 0 / {} instance colors changed",
+        a.dots.len()
+    );
 }

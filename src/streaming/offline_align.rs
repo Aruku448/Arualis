@@ -1,380 +1,192 @@
-use std::f32::consts::PI;
+use std::{collections::VecDeque, f32::consts::PI};
 
-use super::lyrics::{LyricWord, SyncedLyrics};
+use super::{lite, local_analysis, lyrics::SyncedLyrics};
+use crate::audio::decoder::{DecodedTrack, WaveThumbnail};
 
 const HOP_HZ: f64 = 100.0; // 10 ms time resolution
-const FFT_N: usize = 1024; // 15.625 Hz/bin @ 16 kHz -> resolves singing harmonics cleanly!
+const FFT_N: usize = 1024; // 15.625 Hz/bin at 16 kHz
 const VOCAL_BINS: usize = 224; // 0 .. ~3500 Hz
 
-struct MirVocalFeatures {
-    /// Combined HPSS center-vocal energy + Harmonic-Sum Pitch Salience (`0.0..1.0` @ 100 Hz).
-    energy: Vec<f32>,
-    /// Triple-cue syllable boundary detector (`0.0..1.0` @ 100 Hz):
-    /// consonant spectral flux + legato vowel-formant cosine shift + singing F0 pitch transitions!
-    onset: Vec<f32>,
+#[derive(Default)]
+pub(crate) struct Alignment {
+    pub shift: f64,
+    pub used_onnx: bool,
 }
 
-/// Research-grade offline non-causal acoustic lyric aligner for local stereo audio files.
-///
-/// Designed for a 250–600 ms background compute budget while playback is already running
-/// (Stage A scrolls immediately; Stage B seamlessly takes over when finished):
-/// 1. **1024-pt Complex-Packed Stereo M/S STFT @ 100 Hz (10 ms hop, 15.6 Hz/bin)**:
-///    Packs Mid `(L+R)/2` into `re` and Side `(L-R)/2` into `im` to compute both spectra in ONE FFT.
-/// 2. **Center-Panning Wiener Mask + 2D Median-Filter HPSS (Fitzgerald 2010)**:
-///    Separates sustained harmonic vocal ridges from broadband drums/snare/guitar transients.
-/// 3. **Harmonic Sum Spectrum (HSS) Singing Pitch Salience (`110–875 Hz`) + Cosine Formant Flux**:
-///    Detects BOTH crisp consonant attacks AND smooth legato vowel/pitch transitions!
-/// 4. **Coarse-to-Fine Global Offset Calibration + Per-Line Viterbi DP Syllable-to-Onset Alignment**.
-pub fn align_local_lyrics_offline(
+#[cfg(all(
+    feature = "kairo",
+    not(any(target_os = "windows", target_os = "android"))
+))]
+pub(crate) fn align_track(
     lyrics: &mut SyncedLyrics,
-    samples: &[[f32; 2]],
-    sample_rate: u32,
+    track: &DecodedTrack,
     allow_global_shift: bool,
-) -> f64 {
-    align_local_lyrics_offline_inner(lyrics, samples, sample_rate, allow_global_shift, true)
+    cancel: &dyn Fn() -> bool,
+) -> Result<Alignment, String> {
+    analyze_track(lyrics, track, allow_global_shift, cancel, None)
 }
 
-/// Run ONLY Pass 1 (global cross-correlation offset calibration) without modifying per-line
-/// `end_sec` or synthesizing words — used before ONNX CTC so ONNX sees the full intact line!
-#[cfg(feature = "onnx-align")]
-pub fn calibrate_global_offset_only(
+/// Waveform, global calibration and Lite share the native-rate scan. Once
+/// line times are known, CTC reads only bounded context windows into memory.
+pub(super) fn analyze_track(
     lyrics: &mut SyncedLyrics,
-    samples: &[[f32; 2]],
-    sample_rate: u32,
-) -> f64 {
-    align_local_lyrics_offline_inner(lyrics, samples, sample_rate, true, false)
-}
-
-fn align_local_lyrics_offline_inner(
-    lyrics: &mut SyncedLyrics,
-    samples: &[[f32; 2]],
-    sample_rate: u32,
+    track: &DecodedTrack,
     allow_global_shift: bool,
-    synthesize_words: bool,
-) -> f64 {
-    if lyrics.lines.is_empty() || samples.len() < 8192 || sample_rate < 8_000 {
-        return 0.0;
+    cancel: &dyn Fn() -> bool,
+    waveform: Option<&dyn Fn(WaveThumbnail)>,
+) -> Result<Alignment, String> {
+    if cancel() {
+        return Err("Local analysis cancelled".into());
+    }
+    let sr = track.sample_rate;
+    let supported = (8_000..=768_000).contains(&sr);
+    let words = supported && lyrics.lines.iter().any(|l| l.words.is_empty());
+    let mut energy =
+        (supported && allow_global_shift && lyrics.lines.len() >= 4).then(|| VocalEnergy::new(sr));
+    #[cfg(feature = "onnx-align")]
+    let try_model = words && super::onnx_align::local_model_available();
+    #[cfg(not(feature = "onnx-align"))]
+    let try_model = false;
+    let mut features = (supported && !try_model && (words || !lyrics.lite.shifts.is_empty()))
+        .then(|| lite::FileFeatures::new(sr, lyrics.lite.artist));
+
+    if waveform.is_none() && !try_model && features.is_none() && energy.is_none() {
+        return Ok(Alignment::default());
+    }
+    let total = local_analysis::scan(track, cancel, waveform, |_, chunk| {
+        if let Some(energy) = &mut energy {
+            energy.push(chunk);
+        }
+        if let Some(features) = &mut features {
+            features.push(chunk);
+        }
+    })?;
+
+    let mut result = Alignment::default();
+    if total >= 8192 {
+        if let Some(energy) = energy {
+            result.shift = calibrate_global_offset(lyrics, &energy.finish(), cancel);
+        }
+    }
+    if cancel() {
+        return Err("Local analysis cancelled".into());
     }
 
-    let feats = extract_mir_vocal_features_100hz(samples, sample_rate);
-    let n = feats.energy.len();
+    #[cfg(feature = "onnx-align")]
+    if try_model && total >= 4096 {
+        let attempt = super::onnx_align::align_local(lyrics, track, total, cancel);
+        if cancel() {
+            return Err("Local analysis cancelled".into());
+        }
+        match attempt {
+            Ok(true) => {
+                result.used_onnx = true;
+                return Ok(result);
+            }
+            Err(err) => log::warn!("ONNX alignment failed: {err}. Using Lite."),
+            Ok(false) => {}
+        }
+        // Decode Lite features only if CTC could not provide any timings.
+        if total >= 8192 {
+            let mut fallback = lite::FileFeatures::new(sr, lyrics.lite.artist);
+            local_analysis::scan(track, cancel, None, |_, chunk| fallback.push(chunk))?;
+            features = Some(fallback);
+        }
+    }
+    if let Some(features) = features.filter(|_| total >= 8192) {
+        lite::align(lyrics, features, cancel);
+        if cancel() {
+            return Err("Local analysis cancelled".into());
+        }
+    }
+    Ok(result)
+}
+
+/// Correlate line activity with the 100 Hz vocal energy envelope. Apply one
+/// offset to line and word boundaries before Lite or ONNX infers missing timings.
+fn calibrate_global_offset(
+    lyrics: &mut SyncedLyrics,
+    energy: &[f32],
+    cancel: &dyn Fn() -> bool,
+) -> f64 {
+    let n = energy.len();
     if n < 100 {
         return 0.0;
     }
 
     let mut applied_shift = 0.0_f64;
 
-    // ==================== PASS 1: Coarse-to-Fine Global Offset Calibration ====================
-    if allow_global_shift && lyrics.lines.len() >= 4 {
-        let mut mask = vec![0.0_f32; n];
-        let mut mask_sum = 0.0_f32;
-        for line in &lyrics.lines {
-            let k0 = ((line.time_sec * HOP_HZ).round() as isize).clamp(0, n as isize - 1) as usize;
-            let k1 = ((line.end_sec * HOP_HZ).round() as isize)
-                .clamp(k0 as isize + 1, n as isize) as usize;
-            for m in &mut mask[k0..k1] {
-                if *m == 0.0 {
-                    *m = 1.0;
-                    mask_sum += 1.0;
-                }
-            }
-        }
-
-        if mask_sum >= 100.0 {
-            let eval_lag = |lag: isize| -> f32 {
-                let mut dot = 0.0_f32;
-                let mut overlap = 0.0_f32;
-                let mut k = 0;
-                while k < n {
-                    if mask[k] > 0.0 {
-                        let ek = k as isize + lag;
-                        if ek >= 0 && (ek as usize) < n {
-                            dot += feats.energy[ek as usize];
-                            overlap += 1.0;
-                        }
-                    }
-                    k += 2;
-                }
-                if overlap < mask_sum * 0.30 {
-                    return 0.0;
-                }
-                let mean_in = dot / overlap;
-                let lag_sec = (lag.abs() as f32) / (HOP_HZ as f32);
-                mean_in / (1.0 + 0.015 * lag_sec)
-            };
-
-            let zero_score = eval_lag(0);
-            let mut best_coarse = 0isize;
-            let mut best_score = zero_score;
-            let mut lag = -400isize;
-            while lag <= 400 {
-                let sc = eval_lag(lag);
-                if sc > best_score {
-                    best_score = sc;
-                    best_coarse = lag;
-                }
-                lag += 5;
-            }
-            let mut best_lag = best_coarse;
-            for fine in (best_coarse - 6).max(-400)..=(best_coarse + 6).min(400) {
-                let sc = eval_lag(fine);
-                if sc > best_score {
-                    best_score = sc;
-                    best_lag = fine;
-                }
-            }
-
-            let shift_sec = best_lag as f64 / HOP_HZ;
-            if best_lag.abs() >= 20 && zero_score > 1e-4 && best_score > zero_score * 1.10 {
-                applied_shift = shift_sec;
-                for line in &mut lyrics.lines {
-                    line.time_sec = (line.time_sec + shift_sec).max(0.0);
-                    line.end_sec = (line.end_sec + shift_sec).max(line.time_sec + 0.4);
-                    for w in &mut line.words {
-                        w.start_sec = (w.start_sec + shift_sec).max(0.0);
-                        w.end_sec = (w.end_sec + shift_sec).max(w.start_sec + 0.04);
-                    }
-                }
+    let mut mask = vec![0.0_f32; n];
+    let mut mask_sum = 0.0_f32;
+    for line in &lyrics.lines {
+        let k0 = ((line.time_sec * HOP_HZ).round() as isize).clamp(0, n as isize - 1) as usize;
+        let k1 =
+            ((line.end_sec * HOP_HZ).round() as isize).clamp(k0 as isize + 1, n as isize) as usize;
+        for m in &mut mask[k0..k1] {
+            if *m == 0.0 {
+                *m = 1.0;
+                mask_sum += 1.0;
             }
         }
     }
 
-    if !synthesize_words {
-        return applied_shift;
-    }
-
-    // ==================== PASS 2: Per-Line Active-Span + Viterbi DP Alignment ====================
-    let line_count = lyrics.lines.len();
-    for line_idx in 0..line_count {
-        if !lyrics.lines[line_idx].words.is_empty() {
-            continue;
-        }
-        let line_start = lyrics.lines[line_idx].time_sec;
-        let line_end = lyrics.lines[line_idx].end_sec;
-        let dur = line_end - line_start;
-        if dur < 0.55 || lyrics.lines[line_idx].text.trim().is_empty() {
-            continue;
-        }
-
-        // Allow up to 220 ms backward look-around if the LRC author tapped slightly late,
-        // without ever intruding into the previous line!
-        let prev_end = if line_idx > 0 {
-            lyrics.lines[line_idx - 1].end_sec
-        } else {
-            0.0
+    if mask_sum >= 100.0 {
+        let eval_lag = |lag: isize| -> f32 {
+            let mut dot = 0.0_f32;
+            let mut overlap = 0.0_f32;
+            let mut k = 0;
+            while k < n {
+                if mask[k] > 0.0 {
+                    let ek = k as isize + lag;
+                    if ek >= 0 && (ek as usize) < n {
+                        dot += energy[ek as usize];
+                        overlap += 1.0;
+                    }
+                }
+                k += 2;
+            }
+            if overlap < mask_sum * 0.30 {
+                return 0.0;
+            }
+            let mean_in = dot / overlap;
+            let lag_sec = (lag.abs() as f32) / (HOP_HZ as f32);
+            mean_in / (1.0 + 0.015 * lag_sec)
         };
-        let search_start = (line_start - 0.22).max(prev_end).min(line_start);
 
-        let k0 = ((search_start * HOP_HZ).floor() as usize).min(n.saturating_sub(1));
-        let k1 = ((line_end * HOP_HZ).ceil() as usize).clamp(k0 + 6, n);
-        let seg_e = &feats.energy[k0..k1];
-        let seg_o = &feats.onset[k0..k1];
-        if seg_e.len() < 6 {
-            continue;
+        let zero_score = eval_lag(0);
+        let mut best_coarse = 0isize;
+        let mut best_score = zero_score;
+        let mut lag = -400isize;
+        while lag <= 400 {
+            if cancel() {
+                return 0.;
+            }
+            let sc = eval_lag(lag);
+            if sc > best_score {
+                best_score = sc;
+                best_coarse = lag;
+            }
+            lag += 5;
         }
-
-        let v_peak = seg_e.iter().copied().fold(0.0_f32, f32::max);
-        if v_peak < 0.04 {
-            continue;
-        }
-
-        // Trim leading pickup silence & trailing instrumental tail using HPSS+HSS vocal energy
-        let start_th = v_peak * 0.22;
-        let end_th = v_peak * 0.19;
-        let nominal_off = ((line_start - search_start) * HOP_HZ).round() as usize;
-        let max_head = (nominal_off + (seg_e.len() * 35) / 100).min(seg_e.len() - 1);
-        let a = seg_e
-            .iter()
-            .position(|&v| v >= start_th)
-            .unwrap_or(nominal_off)
-            .min(max_head);
-        let b_raw = seg_e
-            .iter()
-            .rposition(|&v| v >= end_th)
-            .unwrap_or(seg_e.len() - 1);
-        let min_span = ((seg_e.len() * 32) / 100).max(20).min(seg_e.len() - 1);
-        let b = b_raw.max((a + min_span).min(seg_e.len() - 1));
-
-        let act_e = &seg_e[a..=b];
-        let act_o = &seg_o[a..=b];
-        let span_frames = act_e.len();
-        if span_frames < 5 {
-            continue;
-        }
-
-        let t_active_start = (k0 + a) as f64 / HOP_HZ;
-        let t_active_end = (k0 + b + 1) as f64 / HOP_HZ;
-
-        let tokens = tokenize_for_viterbi(&lyrics.lines[line_idx].text);
-        let timed_indices: Vec<usize> = tokens
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, w, _))| *w > 1e-4)
-            .map(|(i, _)| i)
-            .collect();
-        let m = timed_indices.len();
-        if m == 0 {
-            continue;
-        }
-
-        // Sharp vocal-energy CDF prior for initial boundary centers
-        let floor = (v_peak as f64) * 0.03;
-        let mut cdf = Vec::with_capacity(span_frames + 1);
-        cdf.push(0.0_f64);
-        let mut acc = 0.0_f64;
-        for &v in act_e {
-            acc += (v.max(0.0) as f64).powf(1.35) + floor;
-            cdf.push(acc);
-        }
-        for c in &mut cdf {
-            *c /= acc.max(1e-6);
-        }
-
-        let total_w: f64 = timed_indices
-            .iter()
-            .map(|&i| tokens[i].1 as f64)
-            .sum::<f64>()
-            .max(1.0);
-        let mut prior_f = vec![0usize; m + 1];
-        let mut w_acc = 0.0_f64;
-        for (j, &ti) in timed_indices.iter().enumerate() {
-            let u = (w_acc / total_w).clamp(0.0, 1.0);
-            prior_f[j] = cdf
-                .partition_point(|&v| v < u)
-                .min(span_frames.saturating_sub(1));
-            w_acc += tokens[ti].1 as f64;
-        }
-        prior_f[0] = 0;
-        prior_f[m] = span_frames;
-
-        let mut pref_e = vec![0.0_f32; span_frames + 1];
-        for i in 0..span_frames {
-            pref_e[i + 1] = pref_e[i] + act_e[i];
-        }
-
-        // Viterbi DP with wider ±400 ms search corridor to snap syllables to real
-        // consonant + legato vowel-formant + F0 pitch-transition peaks!
-        let search_rad: usize = 40; // ±400 ms
-        let min_step: usize = 2;    // >= 20 ms
-        let neg_inf = -1e18_f32;
-
-        let mut lo = vec![0usize; m + 1];
-        let mut hi = vec![0usize; m + 1];
-        lo[0] = 0;
-        hi[0] = 0;
-        lo[m] = span_frames;
-        hi[m] = span_frames;
-        for j in 1..m {
-            let min_allowed = j * min_step;
-            let max_allowed = span_frames.saturating_sub((m - j) * min_step);
-            let p = prior_f[j].clamp(min_allowed, max_allowed);
-            lo[j] = p.saturating_sub(search_rad).max(min_allowed);
-            hi[j] = (p + search_rad).min(max_allowed);
-            if lo[j] > hi[j] {
-                lo[j] = p;
-                hi[j] = p;
+        let mut best_lag = best_coarse;
+        for fine in (best_coarse - 6).max(-400)..=(best_coarse + 6).min(400) {
+            let sc = eval_lag(fine);
+            if sc > best_score {
+                best_score = sc;
+                best_lag = fine;
             }
         }
 
-        let mut dp: Vec<Vec<f32>> = (0..=m)
-            .map(|j| vec![neg_inf; hi[j] - lo[j] + 1])
-            .collect();
-        let mut back: Vec<Vec<usize>> = (0..=m)
-            .map(|j| vec![0usize; hi[j] - lo[j] + 1])
-            .collect();
-        dp[0][0] = 0.0;
-
-        for j in 0..m {
-            let (_, tok_w, is_space) = tokens[timed_indices[j]];
-            let exp_dur = ((prior_f[j + 1] as f32 - prior_f[j] as f32).max(4.0))
-                .max((tok_w as f32 / total_w as f32) * (span_frames as f32) * 0.55);
-
-            for cur_idx in 0..dp[j + 1].len() {
-                let f_end = lo[j + 1] + cur_idx;
-                let mut best_val = neg_inf;
-                let mut best_prev = 0usize;
-
-                for prev_idx in 0..dp[j].len() {
-                    let prev_score = dp[j][prev_idx];
-                    if prev_score <= neg_inf * 0.5 {
-                        continue;
-                    }
-                    let f_start = lo[j] + prev_idx;
-                    if f_end < f_start + min_step {
-                        continue;
-                    }
-                    let seg_len = (f_end - f_start) as f32;
-                    let mean_e = (pref_e[f_end] - pref_e[f_start]) / seg_len;
-                    let onset_at_start = act_o[f_start.min(span_frames - 1)];
-
-                    let ratio = seg_len / exp_dur;
-                    let dur_pen = -1.05 * (ratio - 1.0) * (ratio - 1.0);
-
-                    let ac_reward = if is_space {
-                        1.65 * (1.0 - mean_e)
-                    } else {
-                        1.15 * onset_at_start + 0.65 * mean_e
-                    };
-
-                    let cand = prev_score + dur_pen + ac_reward;
-                    if cand > best_val {
-                        best_val = cand;
-                        best_prev = prev_idx;
-                    }
+        let shift_sec = best_lag as f64 / HOP_HZ;
+        if best_lag.abs() >= 20 && zero_score > 1e-4 && best_score > zero_score * 1.10 {
+            applied_shift = shift_sec;
+            for line in &mut lyrics.lines {
+                line.time_sec = (line.time_sec + shift_sec).max(0.0);
+                line.end_sec = (line.end_sec + shift_sec).max(line.time_sec + 0.4);
+                for w in &mut line.words {
+                    w.start_sec = (w.start_sec + shift_sec).max(0.0);
+                    w.end_sec = (w.end_sec + shift_sec).max(w.start_sec + 0.04);
                 }
-                dp[j + 1][cur_idx] = best_val;
-                back[j + 1][cur_idx] = best_prev;
-            }
-        }
-
-        let mut bounds = vec![0usize; m + 1];
-        if dp[m][0] > neg_inf * 0.5 {
-            let mut cur = 0usize;
-            for j in (1..=m).rev() {
-                bounds[j] = lo[j] + cur;
-                cur = back[j][cur];
-            }
-            bounds[0] = 0;
-        } else {
-            bounds = prior_f;
-        }
-
-        let mut words = Vec::with_capacity(tokens.len());
-        let mut timed_pos = 0usize;
-        for (txt, w, _) in tokens {
-            if w > 1e-4 {
-                let f0 = bounds[timed_pos];
-                let f1 = bounds[timed_pos + 1].max(f0 + 2);
-                timed_pos += 1;
-                let t0 = (k0 + a + f0) as f64 / HOP_HZ;
-                let t1 = ((k0 + a + f1) as f64 / HOP_HZ).max(t0 + 0.04);
-                words.push(LyricWord {
-                    start_sec: t0,
-                    end_sec: t1,
-                    text: txt,
-                });
-            } else {
-                let anchor_t = if timed_pos == 0 {
-                    t_active_start
-                } else {
-                    (k0 + a + bounds[timed_pos]) as f64 / HOP_HZ
-                };
-                words.push(LyricWord {
-                    start_sec: anchor_t,
-                    end_sec: (anchor_t + 0.01).min(t_active_end),
-                    text: txt,
-                });
-            }
-        }
-
-        if !words.is_empty() {
-            let line = &mut lyrics.lines[line_idx];
-            line.words = words;
-            if t_active_start < line.time_sec {
-                line.time_sec = t_active_start;
-            }
-            if t_active_end + 0.9 < line.end_sec {
-                line.end_sec = (t_active_end + 0.35).min(line.end_sec);
             }
         }
     }
@@ -382,48 +194,99 @@ fn align_local_lyrics_offline_inner(
     applied_shift
 }
 
-/// Extract 100 Hz (10 ms) MIR vocal features using:
-/// - 1024-pt complex-packed Stereo M/S STFT (`15.625 Hz/bin`)
-/// - Center-Panning Wiener Soft Mask + 2D Median-Filter HPSS (Fitzgerald 2010)
-/// - Harmonic Sum Spectrum (HSS) Singing Pitch Salience (`110–875 Hz`)
-/// - Triple-Cue Syllable Onset (consonant spectral flux + legato cosine formant shift + F0 step)
-fn extract_mir_vocal_features_100hz(samples: &[[f32; 2]], sample_rate: u32) -> MirVocalFeatures {
-    let stride = (sample_rate / 16_000).max(1) as usize;
-    let eff_sr = sample_rate as f32 / stride as f32;
-    let hop = ((eff_sr / HOP_HZ as f32).round() as usize).max(64);
-    let bin_hz = eff_sr / FFT_N as f32;
+fn frame_center(frame: usize, sample_rate: u32) -> usize {
+    ((frame as u64 * sample_rate as u64 + 50) / 100) as usize
+}
 
-    let b_lo = ((250.0 / bin_hz).floor() as usize).clamp(4, VOCAL_BINS - 8);
-    let b_hi = ((3400.0 / bin_hz).ceil() as usize).clamp(b_lo + 8, VOCAL_BINS);
-    let f0_lo = ((110.0 / bin_hz).floor() as usize).clamp(4, 30);
-    let f0_hi = ((875.0 / bin_hz).ceil() as usize).clamp(f0_lo + 8, VOCAL_BINS / 3);
+/// A source-rate window for the M/S STFT, then a 13-row ring for the
+/// centered HPSS median. Only the two scalar observations per 10 ms survive.
+struct VocalEnergy {
+    sr: u32,
+    stride: usize,
+    window: [f32; FFT_N],
+    vocal: std::ops::Range<usize>,
+    pitch: std::ops::Range<usize>,
+    pcm: VecDeque<[f32; 2]>,
+    offset: usize,
+    frame: usize,
+    rows: VecDeque<[f32; VOCAL_BINS]>,
+    raw_energy: Vec<f32>,
+    raw_pitch: Vec<f32>,
+}
 
-    // Precompute Hann window
-    let mut win = [0.0_f32; FFT_N];
-    for i in 0..FFT_N {
-        win[i] = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_N - 1) as f32).cos());
+impl VocalEnergy {
+    fn new(sample_rate: u32) -> Self {
+        let stride = (sample_rate / 16_000).max(1) as usize;
+        let eff_sr = sample_rate as f32 / stride as f32;
+        let bin_hz = eff_sr / FFT_N as f32;
+
+        let b_lo = ((250.0 / bin_hz).floor() as usize).clamp(4, VOCAL_BINS - 8);
+        let b_hi = ((3400.0 / bin_hz).ceil() as usize).clamp(b_lo + 8, VOCAL_BINS);
+        let f0_lo = ((110.0 / bin_hz).floor() as usize).clamp(4, 30);
+        let f0_hi = ((875.0 / bin_hz).ceil() as usize).clamp(f0_lo + 8, VOCAL_BINS / 3);
+
+        // Precompute Hann window
+        let mut win = [0.0_f32; FFT_N];
+        for (i, value) in win.iter_mut().enumerate() {
+            *value = 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_N - 1) as f32).cos());
+        }
+
+        Self {
+            sr: sample_rate,
+            stride,
+            window: win,
+            vocal: b_lo..b_hi,
+            pitch: f0_lo..f0_hi,
+            pcm: VecDeque::with_capacity(FFT_N * stride + 8192),
+            offset: 0,
+            frame: 0,
+            rows: VecDeque::with_capacity(13),
+            raw_energy: Vec::new(),
+            raw_pitch: Vec::new(),
+        }
     }
 
-    let dec_len = samples.len() / stride;
-    let num_frames = dec_len.saturating_sub(FFT_N) / hop + 1;
-    // Flat `[frame * VOCAL_BINS + bin]` center-weighted magnitude spectrogram
-    let mut spec = vec![0.0_f32; num_frames * VOCAL_BINS];
+    fn push(&mut self, samples: &[[f32; 2]]) {
+        self.pcm.extend(samples);
+        self.advance(false);
+    }
 
-    let mut re = [0.0_f32; FFT_N];
-    let mut im = [0.0_f32; FFT_N];
+    fn advance(&mut self, eof: bool) {
+        let total = self.offset + self.pcm.len();
+        let limit = (total as u64 * 100).div_ceil(self.sr as u64) as usize;
+        let half = FFT_N / 2 * self.stride;
+        while self.frame < limit {
+            // Anchor each window to the source clock. At 44.1 kHz a rounded
+            // 220.5-sample decimated hop drifts by 680 ms in five minutes.
+            let center = frame_center(self.frame, self.sr);
+            if !eof && center + half - self.stride >= total {
+                break;
+            }
+            let row = self.spectrum(center);
+            self.push_row(row);
+            self.frame += 1;
+        }
+        let keep = frame_center(self.frame, self.sr)
+            .saturating_sub(half)
+            .min(total);
+        self.pcm.drain(..keep - self.offset);
+        self.offset = keep;
+    }
 
-    for frame_i in 0..num_frames {
-        let base = frame_i * hop * stride;
+    fn spectrum(&self, center: usize) -> [f32; VOCAL_BINS] {
+        let mut re = [0.0; FFT_N];
+        let mut im = [0.0; FFT_N];
         for j in 0..FFT_N {
-            let [l, r] = samples[base + j * stride];
-            let w = win[j];
-            // Complex-pack M into real and S into imag -> compute BOTH FFTs in ONE pass!
+            let idx =
+                (center + j * self.stride).wrapping_sub(FFT_N / 2 * self.stride + self.offset);
+            let [l, r] = self.pcm.get(idx).copied().unwrap_or_default();
+            let w = self.window[j];
+            // Pack mid and side into one complex FFT.
             re[j] = 0.5 * (l + r) * w;
             im[j] = 0.5 * (l - r) * w;
         }
         fft_1024(&mut re, &mut im);
-
-        let row = &mut spec[frame_i * VOCAL_BINS..(frame_i + 1) * VOCAL_BINS];
+        let mut row = [0.; VOCAL_BINS];
         for k in 1..VOCAL_BINS {
             let rk = re[k];
             let ik = im[k];
@@ -439,44 +302,33 @@ fn extract_mir_vocal_features_100hz(samples: &[[f32; 2]], sample_rate: u32) -> M
             let center_mask = m2 / (m2 + 1.35 * s2 + 1e-10);
             row[k] = m2.sqrt() * center_mask;
         }
+
+        row
     }
 
-    // 2D Median-Filter HPSS (Fitzgerald 2010) + HSS Pitch Salience + Triple-Cue Onset
-    let mut raw_energy = Vec::with_capacity(num_frames);
-    let mut raw_pitch = Vec::with_capacity(num_frames);
-    let mut raw_flux = Vec::with_capacity(num_frames);
-    let mut raw_formant = Vec::with_capacity(num_frames);
-    let mut f0_track = vec![0usize; num_frames];
-
-    // Ring buffer of last 5 HPSS vocal frames for legato cosine formant shift (40 ms delta)
-    let mut ring_v = vec![vec![0.0_f32; VOCAL_BINS]; 5];
-    let mut prev_log_v = [0.0_f32; VOCAL_BINS];
-
-    for t in 0..num_frames {
-        let cur_slot = t % 5;
-        let prev_slot = (t + 5 - 4) % 5; // 40 ms earlier for legato vowel transition
-
-        let row_t = &spec[t * VOCAL_BINS..(t + 1) * VOCAL_BINS];
-        let v_cur = &mut ring_v[cur_slot];
-
-        // Compute HPSS harmonic-masked vocal spectrum `v_cur[k]` for bins `4..VOCAL_BINS`
-        let t_m6 = t.saturating_sub(6);
-        let t_m4 = t.saturating_sub(4);
-        let t_m2 = t.saturating_sub(2);
-        let t_p2 = (t + 2).min(num_frames - 1);
-        let t_p4 = (t + 4).min(num_frames - 1);
-        let t_p6 = (t + 6).min(num_frames - 1);
-
+    fn push_row(&mut self, row: [f32; VOCAL_BINS]) {
+        // Clamp the six missing rows at either end to the nearest real row.
+        if self.rows.is_empty() {
+            self.rows.resize(6, row);
+        }
+        self.rows.push_back(row);
+        if self.rows.len() < 13 {
+            return;
+        }
+        let row_t = &self.rows[6];
+        let mut v_cur = [0.0_f32; VOCAL_BINS];
+        let (b_lo, b_hi) = (self.vocal.start, self.vocal.end);
+        let (f0_lo, f0_hi) = (self.pitch.start, self.pitch.end);
         for k in 4..VOCAL_BINS {
             // 7-tap horizontal (time) median spanning 120 ms -> harmonic ridge `h`
             let h = median7([
-                spec[t_m6 * VOCAL_BINS + k],
-                spec[t_m4 * VOCAL_BINS + k],
-                spec[t_m2 * VOCAL_BINS + k],
+                self.rows[0][k],
+                self.rows[2][k],
+                self.rows[4][k],
                 row_t[k],
-                spec[t_p2 * VOCAL_BINS + k],
-                spec[t_p4 * VOCAL_BINS + k],
-                spec[t_p6 * VOCAL_BINS + k],
+                self.rows[8][k],
+                self.rows[10][k],
+                self.rows[12][k],
             ]);
             // 7-tap vertical (frequency) median spanning ~190 Hz -> percussive broadband `p`
             let p = median7([
@@ -494,24 +346,10 @@ fn extract_mir_vocal_features_100hz(samples: &[[f32; 2]], sample_rate: u32) -> M
             v_cur[k] = row_t[k] * h_mask;
         }
 
-        // 1. Vocal formant band energy + positive log-spectral flux (consonants & entries)
-        let mut e_sum = 0.0_f32;
-        let mut flux = 0.0_f32;
-        for k in b_lo..b_hi {
-            let v = v_cur[k];
-            e_sum += v;
-            let lv = (1.0 + 18.0 * v).ln();
-            let d = lv - prev_log_v[k];
-            if d > 0.0 {
-                flux += d;
-            }
-            prev_log_v[k] = lv;
-        }
-        let band_e = e_sum / (b_hi - b_lo).max(1) as f32;
+        let band_e = v_cur[b_lo..b_hi].iter().sum::<f32>() / (b_hi - b_lo) as f32;
 
-        // 2. Harmonic Sum Spectrum (HSS) singing pitch salience across 110..875 Hz (5 harmonics!)
+        // Harmonic Sum Spectrum (HSS) singing pitch salience across 110..875 Hz (5 harmonics!)
         let mut best_hss = 0.0_f32;
-        let mut best_f0 = f0_lo;
         for b in f0_lo..f0_hi {
             let mut s = v_cur[b];
             let b2 = b * 2;
@@ -532,86 +370,64 @@ fn extract_mir_vocal_features_100hz(samples: &[[f32; 2]], sample_rate: u32) -> M
             }
             if s > best_hss {
                 best_hss = s;
-                best_f0 = b;
             }
         }
-        f0_track[t] = best_f0;
 
-        // 3. Legato vowel-formant cosine spectral shift (between t and t-40ms)
-        let formant_shift = if t >= 4 {
-            let mut dot = 0.0_f32;
-            let mut n1 = 0.0_f32;
-            let mut n2 = 0.0_f32;
-            for k in b_lo..b_hi {
-                let a = ring_v[cur_slot][k];
-                let b = ring_v[prev_slot][k];
-                dot += a * b;
-                n1 += a * a;
-                n2 += b * b;
-            }
-            let denom = (n1 * n2).sqrt();
-            if denom > 1e-6 {
-                (1.0 - (dot / denom).clamp(0.0, 1.0)) * band_e
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-
-        raw_energy.push(band_e);
-        raw_pitch.push(best_hss);
-        raw_flux.push(flux);
-        raw_formant.push(formant_shift);
+        self.raw_energy.push(band_e);
+        self.raw_pitch.push(best_hss);
+        self.rows.pop_front();
     }
 
-    normalize_percentile(&mut raw_energy, 92);
-    normalize_percentile(&mut raw_pitch, 92);
-    normalize_percentile(&mut raw_flux, 95);
-    normalize_percentile(&mut raw_formant, 95);
-
-    // Combine normalized vocal band energy + HSS pitch salience, then 5-tap median smooth
-    let mut energy = vec![0.0_f32; num_frames];
-    for t in 0..num_frames {
-        energy[t] = (0.52 * raw_energy[t] + 0.48 * raw_pitch[t]).clamp(0.0, 1.0);
-    }
-    if num_frames >= 5 {
-        let copy = energy.clone();
-        for t in 2..num_frames - 2 {
-            let mut w5 = [copy[t - 2], copy[t - 1], copy[t], copy[t + 1], copy[t + 2]];
-            w5.sort_by(|a, b| a.total_cmp(b));
-            energy[t] = w5[2];
+    fn finish(mut self) -> Vec<f32> {
+        self.advance(true);
+        if let Some(&last) = self.rows.back() {
+            for _ in 0..6 {
+                self.push_row(last);
+            }
         }
-    }
+        let (mut raw_energy, mut raw_pitch) = (self.raw_energy, self.raw_pitch);
+        let num_frames = raw_energy.len();
+        normalize_percentile(&mut raw_energy, 92);
+        normalize_percentile(&mut raw_pitch, 92);
 
-    // Triple-cue syllable boundary curve: consonant flux + legato formant shift + singing F0 step
-    let mut onset = vec![0.0_f32; num_frames];
-    for t in 0..num_frames {
-        let pitch_step = if t >= 3
-            && energy[t] > 0.22
-            && (f0_track[t] as isize - f0_track[t - 3] as isize).abs() >= 2
-        {
-            1.0_f32
-        } else {
-            0.0_f32
-        };
-        onset[t] = (0.48 * raw_flux[t] + 0.36 * raw_formant[t] + 0.16 * pitch_step).clamp(0.0, 1.0);
+        // Reuse the two scalar arrays as input and output of the 5-tap median.
+        for (energy, pitch) in raw_energy.iter_mut().zip(&raw_pitch) {
+            *energy = (0.52 * *energy + 0.48 * pitch).clamp(0.0, 1.0);
+        }
+        if num_frames < 5 {
+            return raw_energy;
+        }
+        raw_pitch.copy_from_slice(&raw_energy);
+        for (out, taps) in raw_pitch[2..].iter_mut().zip(raw_energy.windows(5)) {
+            let mut taps: [f32; 5] = taps.try_into().unwrap();
+            taps.sort_unstable_by(f32::total_cmp);
+            *out = taps[2];
+        }
+        raw_pitch
     }
-
-    MirVocalFeatures { energy, onset }
 }
 
 #[inline]
 fn median7(mut v: [f32; 7]) -> f32 {
-    // Fast partial insertion sort for 7 floats (zero branches/allocs)
-    for i in 1..7 {
-        let x = v[i];
-        let mut j = i;
-        while j > 0 && v[j - 1] > x {
-            v[j] = v[j - 1];
-            j -= 1;
-        }
-        v[j] = x;
+    // Median selection network. Only slot 3 needs to be ordered.
+    for (i, j) in [
+        (0, 5),
+        (0, 3),
+        (1, 6),
+        (2, 4),
+        (0, 1),
+        (3, 5),
+        (2, 6),
+        (2, 3),
+        (3, 6),
+        (4, 5),
+        (1, 4),
+        (1, 3),
+        (3, 4),
+    ] {
+        let (a, b) = (v[i], v[j]);
+        v[i] = if a < b { a } else { b };
+        v[j] = if a < b { b } else { a };
     }
     v[3]
 }
@@ -621,9 +437,11 @@ fn normalize_percentile(vals: &mut [f32], pct: usize) {
         return;
     }
     let mut sorted = vals.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
     let idx = (sorted.len() * pct / 100).min(sorted.len() - 1);
-    let scale = sorted[idx].max(1e-5);
+    let scale = sorted
+        .select_nth_unstable_by(idx, f32::total_cmp)
+        .1
+        .max(1e-5);
     for v in vals.iter_mut() {
         *v = (*v / scale).clamp(0.0, 1.0);
     }
@@ -675,120 +493,97 @@ fn fft_1024(re: &mut [f32; FFT_N], im: &mut [f32; FFT_N]) {
     }
 }
 
-/// Tokenize a line for Viterbi DP alignment: returns `(text, linguistic_weight, is_space)`.
-/// Unifies Kanji + `(kana)` furigana ruby pairs and assigns `0.0` weight to all punctuation!
-fn tokenize_for_viterbi(text: &str) -> Vec<(String, f32, bool)> {
-    let chars: Vec<char> = text.chars().collect();
-    let has_kana = chars.iter().any(|&c| ('\u{3040}'..='\u{30FF}').contains(&c));
-    let is_cjk = |c: char| -> bool {
-        ('\u{3040}'..='\u{30FF}').contains(&c)
-            || ('\u{4E00}'..='\u{9FFF}').contains(&c)
-            || ('\u{AC00}'..='\u{D7AF}').contains(&c)
-    };
-    let is_kanji = |c: char| -> bool { ('\u{4E00}'..='\u{9FFF}').contains(&c) || c == '々' };
-    let is_kana = |c: char| -> bool { ('\u{3040}'..='\u{30FF}').contains(&c) || c == 'ー' };
-    let is_small = |c: char| -> bool {
-        matches!(
-            c,
-            'ゃ' | 'ゅ' | 'ょ' | 'っ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ'
-                | 'ャ' | 'ュ' | 'ョ' | 'ッ' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ'
-        )
-    };
-    let is_punct = |c: char| -> bool {
-        c.is_ascii_punctuation()
-            || matches!(
-                c,
-                '，' | '。' | '、' | '！' | '？' | '；' | '：' | '…' | '—' | '·' | '～' | '・'
-                    | '（' | '）' | '【' | '】' | '「' | '」' | '『' | '』' | '《' | '》'
-                    | '“' | '”' | '‘' | '’' | '〈' | '〉' | '〔' | '〕'
-            )
-    };
-
-    let mut raw: Vec<(String, f32, bool)> = Vec::new();
-    let mut latin = String::new();
-    let flush_latin = |buf: &mut String, out: &mut Vec<(String, f32, bool)>| {
-        if !buf.is_empty() {
-            let w = (buf.chars().count() as f32 * 0.42).clamp(0.75, 2.2);
-            out.push((std::mem::take(buf), w, false));
-        }
-    };
-
-    let mut idx = 0;
-    while idx < chars.len() {
-        let ch = chars[idx];
-        let in_word = (ch == '\'' || ch == '-')
-            && !latin.is_empty()
-            && idx + 1 < chars.len()
-            && chars[idx + 1].is_ascii_alphanumeric();
-        if ch.is_ascii_alphanumeric() || in_word {
-            latin.push(ch);
-            idx += 1;
-            continue;
-        }
-        flush_latin(&mut latin, &mut raw);
-
-        if is_kanji(ch) {
-            let mut k_end = idx + 1;
-            while k_end < chars.len() && is_kanji(chars[k_end]) {
-                k_end += 1;
-            }
-            if k_end < chars.len() && matches!(chars[k_end], '(' | '（') {
-                let close = if chars[k_end] == '(' { ')' } else { '）' };
-                if let Some(rel) = chars[k_end + 1..].iter().position(|&c| c == close) {
-                    let ruby = &chars[k_end + 1..k_end + 1 + rel];
-                    if !ruby.is_empty() && ruby.iter().all(|&c| is_kana(c)) {
-                        let s: String = chars[idx..=k_end + 1 + rel].iter().collect();
-                        let rw: f32 = ruby
-                            .iter()
-                            .map(|&c| if is_small(c) { 0.35 } else { 0.85 })
-                            .sum::<f32>()
-                            .max(0.85);
-                        raw.push((s, rw, false));
-                        idx = k_end + 2 + rel;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if ch.is_whitespace() {
-            let prev_cjk = idx > 0 && is_cjk(chars[idx - 1]);
-            let next_cjk = idx + 1 < chars.len() && is_cjk(chars[idx + 1]);
-            let w = if ch == '\u{3000}' || prev_cjk || next_cjk {
-                2.0
-            } else {
-                0.32
-            };
-            raw.push((ch.to_string(), w, true));
-        } else if is_punct(ch) {
-            raw.push((ch.to_string(), 0.0, false));
-        } else {
-            let w = if is_small(ch) {
-                0.35
-            } else if matches!(ch, 'の' | 'を' | 'に' | 'は' | 'が' | 'で' | 'と' | '的' | '了' | '着') {
-                0.75
-            } else if has_kana && is_kanji(ch) {
-                1.60
-            } else if is_kana(ch) {
-                0.85
-            } else {
-                1.0
-            };
-            raw.push((ch.to_string(), w, false));
-        }
-        idx += 1;
-    }
-    flush_latin(&mut latin, &mut raw);
-    raw
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::streaming::lyrics::parse_lrc;
 
+    fn align_local_lyrics_offline(
+        lyrics: &mut SyncedLyrics,
+        samples: &[[f32; 2]],
+        sr: u32,
+        allow_global_shift: bool,
+    ) -> f64 {
+        let mut energy = allow_global_shift.then(|| VocalEnergy::new(sr));
+        let mut features = lite::FileFeatures::new(sr, lyrics.lite.artist);
+        for chunk in samples.chunks(8192) {
+            if let Some(energy) = &mut energy {
+                energy.push(chunk);
+            }
+            features.push(chunk);
+        }
+        let shift = energy.map_or(0., |e| {
+            calibrate_global_offset(lyrics, &e.finish(), &|| false)
+        });
+        lite::align(lyrics, features, &|| false);
+        shift
+    }
+
     #[test]
-    fn test_hpss_hss_viterbi_offline_align_offset_and_syllable_onsets() {
+    fn centered_fft_and_hpss_match_the_full_spectrogram_at_both_edges() {
+        let pcm: Vec<_> = (0..38_717)
+            .map(|i| {
+                let voice = (i % 127) as f32 * ((i / 713) % 7) as f32 / 1000.;
+                let side = (i % 31) as f32 / 101.;
+                [voice + side, voice - side]
+            })
+            .collect();
+        let mut energy = VocalEnergy::new(44_100);
+        for chunk in pcm.chunks(317) {
+            energy.push(chunk);
+            assert!(energy.pcm.len() <= FFT_N * energy.stride);
+            assert!(energy.rows.len() < 13);
+        }
+        let got = energy.finish();
+        assert_eq!(got.len(), 88);
+        // Values from the previous full-track 44.1 kHz spectrogram.
+        for (frame, expected) in [
+            (0, 0.000341743),
+            (1, 0.052783534),
+            (2, 0.16050676),
+            (42, 0.8653461),
+            (45, 0.7611631),
+            (85, 0.63249445),
+            (86, 0.7540124),
+            (87, 0.7644996),
+        ] {
+            assert!((got[frame] - expected).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn median_network_selects_middle() {
+        for mask in 0..128 {
+            let values = std::array::from_fn(|i| ((mask >> i) & 1) as f32);
+            let mut sorted = values;
+            sorted.sort_by(f32::total_cmp);
+            assert_eq!(median7(values), sorted[3]);
+        }
+    }
+
+    #[test]
+    fn exact_frame_clock() {
+        for sr in [16000, 44100, 48000, 88200, 96000, 192000] {
+            assert_eq!(frame_center(30000, sr), sr as usize * 300);
+        }
+    }
+
+    #[test]
+    fn late_and_dense_lines_do_not_panic() {
+        let mut lrc = parse_lrc(&format!(
+            "[00:00.00]{}\n[00:00.60]abc\n[00:05.00]late",
+            "あ".repeat(100)
+        ));
+        let pcm = (0..32000)
+            .map(|i| [(i as f32 * 0.15).sin(); 2])
+            .collect::<Vec<_>>();
+        align_local_lyrics_offline(&mut lrc, &pcm, 16000, false);
+        assert!(lrc.lines[0].words.is_empty());
+        assert!(lrc.lines.last().unwrap().words.is_empty());
+    }
+
+    #[test]
+    fn global_calibration_precedes_lite_word_timing() {
         let sr = 16_000u32;
         let total = (20 * sr) as usize;
         let mut pcm = vec![[0.0_f32; 2]; total];

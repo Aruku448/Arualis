@@ -1,10 +1,12 @@
 use egui::{Color32, FontFamily, FontId, Pos2, Rect, Vec2};
 
 use crate::dsp::AudioFrameMetrics;
+use crate::streaming::lyric_timing::{phrase_spans, LineCursor};
 use crate::streaming::lyrics::SyncedLyrics;
 
 #[derive(Clone, Copy)]
 struct LineSpring {
+    target_y: f32,
     y: f32,
     vy: f32,
     scale: f32,
@@ -18,6 +20,7 @@ struct LineSpring {
 impl Default for LineSpring {
     fn default() -> Self {
         Self {
+            target_y: 0.0,
             y: 0.0,
             vy: 0.0,
             scale: 0.84,
@@ -59,12 +62,13 @@ pub struct AmllLyricsRenderer {
     last_active: Option<usize>,
     interlude_scale: f32,
     interlude_vel: f32,
-    // Zero-mean M/S vocal elastic time-warp state for line-only LRC
-    smart_cursor: f32,
-    vp_local: f32,
+    cursor: LineCursor,
+    live: crate::streaming::lite::Live,
+    sweep: super::word_sweep::Sweep,
+    pub motion_sweep: bool,
+    pub prefer_live: bool,
     synth_line_idx: Option<usize>,
     synth_tokens: Vec<(String, f32, f32)>,
-    synth_total_weight: f32,
 }
 
 impl Default for AmllLyricsRenderer {
@@ -76,11 +80,13 @@ impl Default for AmllLyricsRenderer {
             last_active: None,
             interlude_scale: 0.0,
             interlude_vel: 0.0,
-            smart_cursor: 0.0,
-            vp_local: 0.55,
+            cursor: LineCursor::default(),
+            live: Default::default(),
+            sweep: Default::default(),
+            motion_sweep: true,
+            prefer_live: false,
             synth_line_idx: None,
             synth_tokens: Vec::new(),
-            synth_total_weight: 1.0,
         }
     }
 }
@@ -107,15 +113,16 @@ impl AmllLyricsRenderer {
         }
 
         if track_version != self.last_track_version || lyrics.lines.len() != self.last_line_count {
+            self.sweep = Default::default();
+            self.live = Default::default();
             self.last_track_version = track_version;
             self.last_line_count = lyrics.lines.len();
             self.last_active = None;
             self.synth_line_idx = None;
             self.synth_tokens.clear();
-            self.smart_cursor = 0.0;
-            self.vp_local = 0.55;
             self.springs.clear();
-            self.springs.resize(lyrics.lines.len(), LineSpring::default());
+            self.springs
+                .resize(lyrics.lines.len(), LineSpring::default());
         }
 
         let dt = dt.clamp(1e-4, 0.05);
@@ -137,75 +144,39 @@ impl AmllLyricsRenderer {
                 }
             }
             self.last_active = active;
-            self.smart_cursor = 0.0;
             self.synth_line_idx = None;
         }
 
         // Advance audio-driven pseudo-verbatim cursor for active line-only LRC
         if let Some(idx) = active {
             let line = &lyrics.lines[idx];
-            if line.words.is_empty() && interlude.is_none() {
+            if (line.words.is_empty() || lyrics.lite.synthesized.get(idx) == Some(&true))
+                && interlude.is_none()
+            {
                 if self.synth_line_idx != Some(idx) {
-                    let (toks, total_w) = tokenize_pseudo_syllables(&line.text);
-                    self.synth_tokens = toks;
-                    self.synth_total_weight = total_w.max(1.0);
+                    self.synth_tokens = phrase_spans(&line.text, line.end_sec - line.time_sec);
+                    self.live
+                        .begin(&self.synth_tokens, line.end_sec - line.time_sec);
                     self.synth_line_idx = Some(idx);
-                    self.smart_cursor = 0.0;
+                    self.cursor = LineCursor::default();
                 }
-                let raw_dur = (line.end_sec - line.time_sec).max(0.8) as f32;
-                let density = self.synth_total_weight / raw_dur;
-                let fill_ratio = (0.91 + ((density - 2.0) / 3.5).clamp(0.0, 1.0) * 0.07).clamp(0.91, 0.98);
-                let eff_dur = (raw_dur * fill_ratio).max(0.65);
-                let elapsed = (pos_sec - line.time_sec).max(0.0) as f32;
-                let lin_p = (elapsed / eff_dur).clamp(0.0, 1.0);
-
-                // If the user sought into the middle of a line, jump cursor cleanly to `lin_p`.
-                if self.smart_cursor == 0.0 && elapsed > 0.25 {
-                    self.smart_cursor = lin_p.min(0.98);
-                }
-
-                // Zero-Mean M/S Vocal Elastic Time-Warp ODE (causal real-time DTW):
-                // 1. Normalize `vocal_presence` against a fast local 1.4s EMA (`vp_local`) so loud
-                //    choruses and quiet verses BOTH average gate ≈ 1.0 (zero systematic drift!),
-                //    while genuine mid-line breaths still drop sharply (~0.42x) and syllable attacks
-                //    surge cleanly (~1.30x).
-                // 2. Restore deviation `δ = u - lin_p` with a smooth elastic spring `-δ / τ`
-                //    (instead of a `1/t_rem` singularity), eliminating end-of-line 3x sprinting!
-                let gate = if metrics.rms > 0.002 {
-                    let vp = metrics.vocal_presence.clamp(0.0, 1.0);
-                    let vo = metrics.vocal_onset.clamp(0.0, 1.0);
-                    let alpha = 1.0 - (-dt / 1.4).exp();
-                    self.vp_local += (vp - self.vp_local) * alpha;
-                    let rel_v = ((vp + 0.12) / (self.vp_local + 0.12)).clamp(0.38, 1.38);
-                    // Blend 70% local-relative modulation + 30% absolute presence + crisp onset snap
-                    (0.70 * rel_v + 0.30 * (0.45 + 0.70 * vp) + 0.22 * vo).clamp(0.35, 1.38)
-                } else {
-                    1.0
-                };
-
-                let delta_p = self.smart_cursor - lin_p;
-                // Elastic time constant adapts to line length (fast 1s rock -> 0.45s, 10s ballad -> 1.6s)
-                let tau_elastic = (eff_dur * 0.24).clamp(0.38, 1.65);
-                let base_vel = (1.0 / eff_dur) * gate - (delta_p / tau_elastic);
-
-                // Smooth tail completion in final 12% so every line lands cleanly at 100%
-                let tail_boost = if lin_p > 0.88 {
-                    let rem_u = (1.0 - self.smart_cursor).max(0.0);
-                    let rem_t = (eff_dur - elapsed).max(0.05);
-                    (rem_u / rem_t) * ((lin_p - 0.88) / 0.12)
-                } else {
-                    0.0
-                };
-
-                let vel = base_vel.max(tail_boost).max(0.0);
-                // Keep acoustic warp inside a natural breathing corridor (±14% of line)
-                let min_u = (lin_p - 0.14).max(0.0);
-                let max_u = (lin_p + 0.14).min(1.0);
-                let next_u = (self.smart_cursor + vel * dt).max(self.smart_cursor);
-                self.smart_cursor = next_u.clamp(min_u.max(self.smart_cursor), max_u.max(self.smart_cursor)).clamp(0.0, 1.0);
+                self.cursor.update(
+                    pos_sec - line.time_sec,
+                    line.end_sec - line.time_sec,
+                    metrics.spectral_motion,
+                );
             }
         }
 
+        let word_time = self
+            .live
+            .update(lyrics, active, pos_sec, metrics, &self.synth_tokens);
+        self.sweep.sample(
+            word_time,
+            metrics.spectral_motion.unwrap_or(f64::NAN),
+            metrics.vocal_presence,
+            metrics.vocal_onset,
+        );
         // Critically-damped spring scale for the 3-dot interlude wave
         let inter_target = if interlude.is_some() { 1.0_f32 } else { 0.0 };
         step_critically_damped(
@@ -226,7 +197,10 @@ impl AmllLyricsRenderer {
             // Portrait mobile: generous vertical stage in the open upper sky, clear of notch/status bar
             let usable_w = (avail_width - safe_l - safe_r).max(220.0);
             let w = (usable_w - 36.0).clamp(220.0, 560.0);
-            let top = (screen.height() * 0.13).clamp(78.0, 140.0).max(safe_t + 18.0) + stage_y_offset;
+            let top = (screen.height() * 0.13)
+                .clamp(78.0, 140.0)
+                .max(safe_t + 18.0)
+                + stage_y_offset;
             let h = (screen.height() * 0.36).clamp(260.0, 380.0);
             (w, top, h, 0.42_f32)
         } else if is_short_landscape {
@@ -271,17 +245,17 @@ impl AmllLyricsRenderer {
             base * line_scale_hint
         };
 
-        let mut target_ys = vec![0.0_f32; lyrics.lines.len()];
-        target_ys[anchor_idx] = anchor_y;
+        // Keep targets in the persistent springs instead of allocating a vector every frame.
+        self.springs[anchor_idx].target_y = anchor_y;
         let mut y_up = anchor_y;
-        for i in (0..anchor_idx).rev() {
+        for (i, spring) in self.springs[..anchor_idx].iter_mut().enumerate().rev() {
             y_up -= (line_height(i) + line_height(i + 1)) * 0.5 + 12.0;
-            target_ys[i] = y_up;
+            spring.target_y = y_up;
         }
         let mut y_dn = anchor_y;
-        for i in (anchor_idx + 1)..lyrics.lines.len() {
+        for (i, spring) in self.springs.iter_mut().enumerate().skip(anchor_idx + 1) {
             y_dn += (line_height(i - 1) + line_height(i)) * 0.5 + 12.0;
-            target_ys[i] = y_dn;
+            spring.target_y = y_dn;
         }
 
         // Step per-line staggered springs (y, scale, alpha, optical blur radius)
@@ -309,7 +283,7 @@ impl AmllLyricsRenderer {
                 }
             };
 
-            let t_y = target_ys[i];
+            let t_y = sp.target_y;
             if !sp.initialized {
                 sp.y = t_y;
                 sp.scale = t_scale;
@@ -378,7 +352,9 @@ impl AmllLyricsRenderer {
                         alpha,
                         accent_rgb,
                     );
-                } else if !line.words.is_empty() {
+                } else if !line.words.is_empty()
+                    && !(self.prefer_live && lyrics.lite.synthesized.get(i) == Some(&true))
+                {
                     draw_verbatim_line(
                         &painter,
                         stage_rect,
@@ -386,7 +362,9 @@ impl AmllLyricsRenderer {
                         sp.y,
                         max_line_w,
                         line,
-                        pos_sec,
+                        word_time,
+                        &mut self.sweep,
+                        self.motion_sweep,
                         &main_font,
                         sp.scale,
                         alpha,
@@ -394,7 +372,7 @@ impl AmllLyricsRenderer {
                     );
                 } else if !self.synth_tokens.is_empty() {
                     // Audio-driven pseudo-verbatim syllables for plain LRC:
-                    // rides live BPM + vocal presence energy with per-syllable float-up & sweep!
+                    // rides playback position and spectral motion with per-syllable float-up & sweep!
                     draw_pseudo_verbatim_line(
                         &painter,
                         stage_rect,
@@ -403,7 +381,9 @@ impl AmllLyricsRenderer {
                         max_line_w,
                         &line.text,
                         &self.synth_tokens,
-                        self.smart_cursor,
+                        self.live
+                            .position()
+                            .unwrap_or_else(|| self.cursor.position()),
                         &main_font,
                         sp.scale,
                         alpha,
@@ -413,16 +393,8 @@ impl AmllLyricsRenderer {
                     let dur = (line.end_sec - line.time_sec).max(0.6);
                     let line_p = ((pos_sec - line.time_sec) / dur).clamp(0.0, 1.0) as f32;
                     draw_swept_line(
-                        &painter,
-                        stage_rect,
-                        center_x,
-                        sp.y,
-                        &line.text,
-                        &main_font,
-                        eff_scale,
-                        line_p,
-                        alpha,
-                        accent_rgb,
+                        &painter, stage_rect, center_x, sp.y, &line.text, &main_font, eff_scale,
+                        line_p, alpha, accent_rgb,
                     );
                 }
             } else {
@@ -462,9 +434,19 @@ impl AmllLyricsRenderer {
                             246,
                             (tr_alpha * 255.0) as u8,
                         );
-                        draw_shadowed_scaled_text(&painter, tr_pos, tr, tr_font, tr_col, tr_scale, tr_alpha);
+                        draw_shadowed_scaled_text(
+                            &painter, tr_pos, tr, tr_font, tr_col, tr_scale, tr_alpha,
+                        );
                     } else {
-                        draw_blurred_text(&painter, tr_pos, tr, tr_font, tr_scale, tr_alpha, sp.blur * 0.85);
+                        draw_blurred_text(
+                            &painter,
+                            tr_pos,
+                            tr,
+                            tr_font,
+                            tr_scale,
+                            tr_alpha,
+                            sp.blur * 0.85,
+                        );
                     }
                 }
             }
@@ -520,6 +502,8 @@ fn draw_verbatim_line(
     max_width: f32,
     line: &crate::streaming::lyrics::LyricLine,
     pos_sec: f64,
+    sweep: &mut super::word_sweep::Sweep,
+    motion_sweep: bool,
     font: &FontId,
     scale: f32,
     line_alpha: f32,
@@ -548,7 +532,7 @@ fn draw_verbatim_line(
 
     let mut cur_x = center_x - total_w * 0.5;
     for (w, &ww) in line.words.iter().zip(widths.iter()) {
-        let dur = (w.end_sec - w.start_sec).max(0.06);
+        let dur = (w.end_sec - w.start_sec).max(f64::EPSILON);
         let wp = ((pos_sec - w.start_sec) / dur).clamp(0.0, 1.0) as f32;
         let smooth_p = smootherstep(wp);
 
@@ -558,15 +542,13 @@ fn draw_verbatim_line(
         let word_scale = scale * (1.0 + 0.045 * pop);
         let word_center = Pos2::new(cur_x + ww * 0.5, y + lift_y);
 
-        let dim_col = Color32::from_rgba_unmultiplied(
-            215,
-            228,
-            245,
-            (line_alpha * 0.36 * 255.0) as u8,
-        );
+        let dim_col =
+            Color32::from_rgba_unmultiplied(215, 228, 245, (line_alpha * 0.36 * 255.0) as u8);
         let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (line_alpha * 255.0) as u8);
         let pad_x = (ww * 0.14).max(6.0);
 
+        let curved = sweep.progress(w.start_sec, w.end_sec, pos_sec);
+        let wp = if motion_sweep { curved } else { wp };
         if wp <= 0.002 {
             // Unsung: draw dim base only (no dual-layer overlap)
             draw_shadowed_scaled_text(
@@ -718,16 +700,37 @@ fn draw_swept_line(
     )
     .intersect(stage_clip);
     let right_painter = painter.with_clip_rect(right_rect);
-    draw_shadowed_scaled_text(&right_painter, pos, text, font.clone(), dim_col, scale, alpha * 0.65);
+    draw_shadowed_scaled_text(
+        &right_painter,
+        pos,
+        text,
+        font.clone(),
+        dim_col,
+        scale,
+        alpha * 0.65,
+    );
 
-    let left_rect = Rect::from_min_max(
-        Pos2::new(x0 - 8.0, y - 38.0),
-        Pos2::new(sweep_x, y + 38.0),
-    )
-    .intersect(stage_clip);
+    let left_rect = Rect::from_min_max(Pos2::new(x0 - 8.0, y - 38.0), Pos2::new(sweep_x, y + 38.0))
+        .intersect(stage_clip);
     let left_painter = painter.with_clip_rect(left_rect);
-    draw_soft_glow_halo(&left_painter, pos, text, font, scale, alpha * 0.34, accent_rgb);
-    draw_shadowed_scaled_text(&left_painter, pos, text, font.clone(), lit_col, scale, alpha);
+    draw_soft_glow_halo(
+        &left_painter,
+        pos,
+        text,
+        font,
+        scale,
+        alpha * 0.34,
+        accent_rgb,
+    );
+    draw_shadowed_scaled_text(
+        &left_painter,
+        pos,
+        text,
+        font.clone(),
+        lit_col,
+        scale,
+        alpha,
+    );
 }
 
 /// Simulate Apple Music distance-based optical soft blur using a unified dual-ring 8-tap
@@ -763,7 +766,12 @@ fn draw_blurred_text(
 
     // Outer diagonal ring (soft bokeh skirt)
     let d = r_out * 0.707;
-    for (ox, oy) in [(-d, -d * 0.85), (d, -d * 0.85), (-d, d * 0.85), (d, d * 0.85)] {
+    for (ox, oy) in [
+        (-d, -d * 0.85),
+        (d, -d * 0.85),
+        (-d, d * 0.85),
+        (d, d * 0.85),
+    ] {
         draw_scaled_text_gpu(
             painter,
             Pos2::new(pos.x + ox, pos.y + oy),
@@ -774,7 +782,12 @@ fn draw_blurred_text(
         );
     }
     // Inner cardinal ring (fills gaps between outer taps so glyphs stay cohesive)
-    for (ox, oy) in [(-r_in, 0.0), (r_in, 0.0), (0.0, -r_in * 0.85), (0.0, r_in * 0.85)] {
+    for (ox, oy) in [
+        (-r_in, 0.0),
+        (r_in, 0.0),
+        (0.0, -r_in * 0.85),
+        (0.0, r_in * 0.85),
+    ] {
         draw_scaled_text_gpu(
             painter,
             Pos2::new(pos.x + ox, pos.y + oy),
@@ -788,138 +801,7 @@ fn draw_blurred_text(
     draw_scaled_text_gpu(painter, pos, text, font, core_col, scale);
 }
 
-/// Split a line-only LRC string into linguistically rhythm-weighted pseudo-syllables:
-/// - In Japanese mixed Kanji+Kana lines, Kanji average ~1.65 morae vs Kana ~0.85 morae!
-/// - In pure Chinese lines, characters stay balanced at 1.0 (particles 0.78).
-/// - Punctuation & spaces carry natural breath-pause weights.
-fn tokenize_pseudo_syllables(text: &str) -> (Vec<(String, f32, f32)>, f32) {
-    let has_kana = text
-        .chars()
-        .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c));
-
-    let mut raw_tokens: Vec<(String, f32)> = Vec::new();
-    let mut latin_buf = String::new();
-
-    let flush_latin = |buf: &mut String, out: &mut Vec<(String, f32)>| {
-        if !buf.is_empty() {
-            let w = (buf.chars().count() as f32 * 0.42).clamp(0.75, 2.2);
-            out.push((std::mem::take(buf), w));
-        }
-    };
-
-    let chars: Vec<char> = text.chars().collect();
-    let is_cjk = |c: char| -> bool {
-        ('\u{3040}'..='\u{30FF}').contains(&c)
-            || ('\u{4E00}'..='\u{9FFF}').contains(&c)
-            || ('\u{AC00}'..='\u{D7AF}').contains(&c)
-    };
-    let is_kanji = |c: char| -> bool { ('\u{4E00}'..='\u{9FFF}').contains(&c) || c == '々' };
-    let is_kana = |c: char| -> bool { ('\u{3040}'..='\u{30FF}').contains(&c) || c == 'ー' };
-    let is_small_kana = |c: char| -> bool {
-        matches!(
-            c,
-            'ゃ' | 'ゅ' | 'ょ' | 'っ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ'
-                | 'ャ' | 'ュ' | 'ョ' | 'ッ' | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ'
-        )
-    };
-    let is_punct = |c: char| -> bool {
-        c.is_ascii_punctuation()
-            || matches!(
-                c,
-                '，' | '。' | '、' | '！' | '？' | '；' | '：' | '…' | '—' | '·' | '～' | '・'
-                    | '（' | '）' | '【' | '】' | '「' | '」' | '『' | '』' | '《' | '》'
-                    | '“' | '”' | '‘' | '’' | '〈' | '〉' | '〔' | '〕'
-            )
-    };
-
-    let mut idx = 0;
-    while idx < chars.len() {
-        let ch = chars[idx];
-        // Keep `'` / `-` inside Latin words only when surrounded by ASCII alphanumerics (e.g. `don't`),
-        // so standalone `--` in `「--探(さが)して」` is treated as zero-weight punctuation!
-        let is_in_word_punct = (ch == '\'' || ch == '-')
-            && !latin_buf.is_empty()
-            && idx + 1 < chars.len()
-            && chars[idx + 1].is_ascii_alphanumeric();
-        if ch.is_ascii_alphanumeric() || is_in_word_punct {
-            latin_buf.push(ch);
-            idx += 1;
-            continue;
-        }
-        flush_latin(&mut latin_buf, &mut raw_tokens);
-
-        // Detect Kanji run + `(kana)` / `（kana）` furigana ruby annotation:
-        // e.g. `抱(かか)`, `月明(つきあ)`, `硝子細工(がらすざいく)`, `暁(あかつき)`.
-        // Merge Kanji + ruby into ONE unified token weighted by the EXACT ruby mora count!
-        if is_kanji(ch) {
-            let mut k_end = idx + 1;
-            while k_end < chars.len() && is_kanji(chars[k_end]) {
-                k_end += 1;
-            }
-            if k_end < chars.len() && matches!(chars[k_end], '(' | '（') {
-                let close = if chars[k_end] == '(' { ')' } else { '）' };
-                if let Some(rel_close) = chars[k_end + 1..].iter().position(|&c| c == close) {
-                    let ruby_slice = &chars[k_end + 1..k_end + 1 + rel_close];
-                    if !ruby_slice.is_empty() && ruby_slice.iter().all(|&c| is_kana(c)) {
-                        let unified: String = chars[idx..=k_end + 1 + rel_close].iter().collect();
-                        let ruby_weight: f32 = ruby_slice
-                            .iter()
-                            .map(|&rc| if is_small_kana(rc) { 0.35 } else { 0.85 })
-                            .sum::<f32>()
-                            .max(0.85);
-                        raw_tokens.push((unified, ruby_weight));
-                        idx = k_end + 2 + rel_close;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        let w = if ch.is_whitespace() {
-            // In CJK lyrics, spaces mark explicit musical breath/rest pauses between clauses
-            // (~1–2 beats), whereas in English they are short word separators!
-            let prev_cjk = idx > 0 && is_cjk(chars[idx - 1]);
-            let next_cjk = idx + 1 < chars.len() && is_cjk(chars[idx + 1]);
-            if ch == '\u{3000}' || prev_cjk || next_cjk {
-                2.20
-            } else {
-                0.32
-            }
-        } else if is_punct(ch) {
-            // Punctuation is never sung — exclude completely from timing & density reference!
-            0.0
-        } else if is_small_kana(ch) {
-            0.35
-        } else if matches!(ch, 'の' | 'を' | 'に' | 'は' | 'が' | 'で' | 'と' | '的' | '了' | '着') {
-            0.75
-        } else if has_kana && is_kanji(ch) {
-            // Japanese Kanji without explicit ruby average ~1.6 morae
-            1.60
-        } else if is_kana(ch) {
-            0.85
-        } else {
-            1.0
-        };
-        raw_tokens.push((ch.to_string(), w));
-        idx += 1;
-    }
-    flush_latin(&mut latin_buf, &mut raw_tokens);
-
-    let total_w: f32 = raw_tokens.iter().map(|(_, w)| *w).sum::<f32>().max(1.0);
-    let mut acc = 0.0_f32;
-    let tokens = raw_tokens
-        .into_iter()
-        .map(|(s, w)| {
-            let start = acc / total_w;
-            acc += w;
-            let end = (acc / total_w).min(1.0);
-            (s, start, end)
-        })
-        .collect();
-    (tokens, total_w)
-}
-
-/// Render synthesized pseudo-syllables driven by live BPM + vocal presence cursor!
+/// Render synthesized syllables driven by the playback clock and spectral motion.
 #[allow(clippy::too_many_arguments)]
 fn draw_pseudo_verbatim_line(
     painter: &egui::Painter,
@@ -965,7 +847,11 @@ fn draw_pseudo_verbatim_line(
             // Zero-weight punctuation: lights smoothly right with the adjacent sung character
             // without consuming any timing budget or getting stuck dim at line end!
             if *s0 <= 1e-5 {
-                if cursor > 0.005 { 1.0 } else { 0.0 }
+                if cursor > 0.005 {
+                    1.0
+                } else {
+                    0.0
+                }
             } else {
                 ((cursor - (*s0 - 0.012).max(0.0)) / 0.012).clamp(0.0, 1.0)
             }
@@ -983,12 +869,8 @@ fn draw_pseudo_verbatim_line(
         let word_scale = scale * (1.0 + 0.042 * pop);
         let word_center = Pos2::new(cur_x + ww * 0.5, y + lift_y);
 
-        let dim_col = Color32::from_rgba_unmultiplied(
-            215,
-            228,
-            245,
-            (line_alpha * 0.38 * 255.0) as u8,
-        );
+        let dim_col =
+            Color32::from_rgba_unmultiplied(215, 228, 245, (line_alpha * 0.38 * 255.0) as u8);
         let lit_col = Color32::from_rgba_unmultiplied(252, 253, 255, (line_alpha * 255.0) as u8);
         let pad_x = (ww * 0.14).max(6.0);
 
@@ -1128,20 +1010,34 @@ mod tests {
 
     #[test]
     fn test_furigana_ruby_unified_and_punctuation_zero_weight() {
-        let (tokens, _total) = tokenize_pseudo_syllables("抱(かか)えた 暁(あかつき) 「--探(さが)して」");
+        let tokens = phrase_spans("抱(かか)えた 暁(あかつき) 「--探(さが)して」", 5.0);
         assert!(tokens.iter().any(|(s, _, _)| s == "抱(かか)"));
         assert!(tokens.iter().any(|(s, _, _)| s == "暁(あかつき)"));
         assert!(tokens.iter().any(|(s, _, _)| s == "探(さが)"));
 
         // `暁(あかつき)` (4 morae) must span ~2x the duration of `抱(かか)` (2 morae)
-        let d_kaka = tokens.iter().find(|(s, _, _)| s == "抱(かか)").map(|(_, a, b)| b - a).unwrap();
-        let d_aka = tokens.iter().find(|(s, _, _)| s == "暁(あかつき)").map(|(_, a, b)| b - a).unwrap();
-        assert!((d_aka / d_kaka - 2.0).abs() < 0.05, "Expected 2x mora ratio, got {d_aka}/{d_kaka}");
+        let d_kaka = tokens
+            .iter()
+            .find(|(s, _, _)| s == "抱(かか)")
+            .map(|(_, a, b)| b - a)
+            .unwrap();
+        let d_aka = tokens
+            .iter()
+            .find(|(s, _, _)| s == "暁(あかつき)")
+            .map(|(_, a, b)| b - a)
+            .unwrap();
+        assert!(
+            (d_aka / d_kaka - 2.0).abs() < 0.05,
+            "Expected 2x mora ratio, got {d_aka}/{d_kaka}"
+        );
 
         // Leading/trailing/dash punctuation must have exact 0.0 duration span
         for (s, a, b) in &tokens {
             if matches!(s.as_str(), "「" | "-" | "」") {
-                assert!((b - a).abs() < 1e-6, "Punctuation '{s}' should have 0 weight");
+                assert!(
+                    (b - a).abs() < 1e-6,
+                    "Punctuation '{s}' should have 0 weight"
+                );
             }
         }
     }

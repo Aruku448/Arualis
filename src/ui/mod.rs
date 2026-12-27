@@ -1,6 +1,11 @@
+mod cover;
 mod inspector;
+mod logo;
+pub(crate) mod lyric_editor;
 pub mod lyrics;
+mod queue;
 mod stage;
+mod word_sweep;
 
 use std::path::PathBuf;
 #[cfg(not(any(target_os = "windows", target_os = "android")))]
@@ -12,8 +17,9 @@ use egui::{
     Sense, Stroke, Vec2,
 };
 
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, PlaybackSnapshot};
 use crate::dsp::AudioFrameMetrics;
+use crate::render::logo::LogoSlot;
 use crate::render::{DockGlassSpec, HudGlassSpecs};
 use crate::streaming::{MprisCommand, StreamingHub, StreamingSnapshot};
 use crate::visual::{ColorPalette, DockPosition, VisualizerScene};
@@ -48,26 +54,22 @@ pub struct HudState {
     pub status_toast: Option<String>,
     toast_shown_at: Option<Instant>,
     last_toast_text: String,
-    pub cover_texture: Option<egui::TextureHandle>,
-    pub prev_cover_texture: Option<egui::TextureHandle>,
-    cover_transition: f32,
-    pub loaded_cover_version: u64,
-    loaded_cover_hash: u64,
+    cover: cover::Cover,
+    logo: logo::Logo,
     stage: stage::Stage,
-    /// Pending UI scale while dragging slider (shows live preview, commits on pointer release!)
+    /// UI scale preview, committed on slider release.
     pub pending_ui_scale: Option<f32>,
-    /// Live drag-scrub fraction on the progress bar (shows preview time while dragging, commits on release!)
+    /// Seek preview as a fraction of the track duration.
     scrub_frac: Option<f32>,
     pub lyrics_renderer: lyrics::AmllLyricsRenderer,
     pub glass_specs: HudGlassSpecs,
-    // Cinema low-intrusion auto-fade & unified snappy UI animation curves (never block input!)
     /// Two-phase droplet morph progress (`0.0` = dissolved into border, `1.0` = full dock)
     hud_alpha: f32,
     /// Two-phase droplet morph progress (`0.0` = dissolved into border, `1.0` = full drawer)
     drawer_alpha: f32,
-    /// Smooth gliding segmented-tab pill position (`0.0` = Queue, `1.0` = Studio)
+    /// Tab indicator position (0 = Queue, 1 = Studio).
     tab_slide: f32,
-    /// Snappy settings sub-page transition (`0.0..1.0`) & slide direction (`+1` forward, `-1` back)
+    /// Page transition progress and direction (+1 forward, -1 back).
     pub page_anim: f32,
     pub page_dir: f32,
     last_settings_page: SettingsPage,
@@ -75,6 +77,7 @@ pub struct HudState {
     pub last_interaction: Instant,
     /// Current detected audio output device key (for per-device latency profiles).
     pub active_audio_device: String,
+    pub system_sample_rate: Option<u32>,
     /// Tap-to-Sync calibration samples in milliseconds.
     pub cal_taps_ms: Vec<f32>,
     pub cal_last_recorded_tick: u64,
@@ -98,8 +101,7 @@ impl HudState {
         }
     }
 
-    /// Restore HUD / drawer visibility cleanly when returning from another Android app or
-    /// system permission dialog so glass frame and UI content are 100% synchronized immediately.
+    /// Reset stale pointer gestures after switching apps or closing a permission dialog.
     pub fn reset_on_resume(&mut self) {
         self.last_interaction = Instant::now();
         self.last_pointer_pos = None;
@@ -126,11 +128,8 @@ impl Default for HudState {
             status_toast: None,
             toast_shown_at: None,
             last_toast_text: String::new(),
-            cover_texture: None,
-            prev_cover_texture: None,
-            cover_transition: 1.0,
-            loaded_cover_version: 0,
-            loaded_cover_hash: 0,
+            cover: cover::Cover::default(),
+            logo: logo::Logo::default(),
             stage: stage::Stage::default(),
             pending_ui_scale: None,
             scrub_frac: None,
@@ -145,6 +144,7 @@ impl Default for HudState {
             last_pointer_pos: None,
             last_interaction: Instant::now(),
             active_audio_device: "default".to_string(),
+            system_sample_rate: None,
             cal_taps_ms: Vec::new(),
             cal_last_recorded_tick: 0,
             cal_last_sample_ms: None,
@@ -158,9 +158,7 @@ impl Default for HudState {
     }
 }
 
-/// Discover and load installed system `.ttf`/`.ttc` fonts as a multi-script fallback chain
-/// (Latin/Cyrillic/Greek -> Simplified Chinese -> Korean Hangul -> Japanese -> Traditional Chinese
-/// -> Thai/Indic/Symbols) so multilingual track titles & lyrics render crisply with zero `□□` tofu.
+/// Load installed TrueType fonts for multilingual labels and lyrics.
 /// Note: `egui`'s `ab_glyph` rasterizer requires TrueType outlines (CFF `.otf` fails silently).
 pub fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -178,9 +176,7 @@ pub fn install_system_fonts(ctx: &egui::Context) {
                 .insert(key.to_string(), FontData::from_owned(bytes).into());
             loaded_summary.push(format!(
                 "{key}={}",
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("?")
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
             ));
             true
         } else {
@@ -193,7 +189,12 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             if !local.trim().is_empty() {
-                dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+                dirs.push(
+                    PathBuf::from(local)
+                        .join("Microsoft")
+                        .join("Windows")
+                        .join("Fonts"),
+                );
             }
         }
         if let Ok(windir) = std::env::var("WINDIR") {
@@ -286,10 +287,7 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     #[cfg(target_os = "android")]
     let (sans_font, fallback_fonts): (Option<PathBuf>, Vec<(&'static str, PathBuf)>) = {
         let pick_first = |candidates: &[&str]| -> Option<PathBuf> {
-            candidates
-                .iter()
-                .map(PathBuf::from)
-                .find(|p| p.is_file())
+            candidates.iter().map(PathBuf::from).find(|p| p.is_file())
         };
         let sans = pick_first(&[
             "/system/fonts/Roboto-Regular.ttf",
@@ -330,15 +328,16 @@ pub fn install_system_fonts(ctx: &egui::Context) {
                 return None;
             }
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s.is_empty() { None } else { Some(PathBuf::from(s)) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(s))
+            }
         };
 
         // Find a TrueType (.ttf/.ttc) font for a given fontconfig language tag (preferring Regular)
         let find_lang_ttf = |lang_query: &str, fallbacks: &[&str]| -> Option<PathBuf> {
-            if let Ok(out) = Command::new("fc-list")
-                .args([lang_query, "file"])
-                .output()
-            {
+            if let Ok(out) = Command::new("fc-list").args([lang_query, "file"]).output() {
                 if out.status.success() {
                     let text = String::from_utf8_lossy(&out.stdout);
                     let mut ttf_paths: Vec<PathBuf> = text
@@ -353,12 +352,28 @@ pub fn install_system_fonts(ctx: &egui::Context) {
                         .collect();
                     // Prefer .ttf + Regular, non-italic, non-bold weights first
                     ttf_paths.sort_by_key(|p| {
-                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+                        let name = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
                         let mut score = 10;
-                        if name.ends_with(".ttc") { score += 1; }
-                        if name.contains("regular") { score -= 6; }
-                        if name.contains("italic") { score += 5; }
-                        if name.contains("bold") || name.contains("thin") || name.contains("extra") || name.contains("light") { score += 3; }
+                        if name.ends_with(".ttc") {
+                            score += 1;
+                        }
+                        if name.contains("regular") {
+                            score -= 6;
+                        }
+                        if name.contains("italic") {
+                            score += 5;
+                        }
+                        if name.contains("bold")
+                            || name.contains("thin")
+                            || name.contains("extra")
+                            || name.contains("light")
+                        {
+                            score += 3;
+                        }
                         score
                     });
                     if let Some(best) = ttf_paths.into_iter().next() {
@@ -418,7 +433,7 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     }
 
     // 2. Append multilingual TrueType fallback chain (ZH -> KO -> JA -> TC -> extra)
-    //    for BOTH Proportional and Monospace so CJK/Hangul/etc. always resolve before built-in Latin-only fonts.
+    //    for both proportional and monospaced text.
     let mut mono_insert_pos = 0usize;
     for (key, path) in fallback_fonts {
         if load_font(key, &path) {
@@ -443,15 +458,13 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     }
 
     ctx.set_fonts(fonts);
-    // Disable integer pixel snapping on text quads so slow 180 Hz spring scrolling & word
-    // float-up glide with true GPU sub-pixel bilinear precision instead of 15–30 Hz 1px steps!
+    // Allow slow lyric motion to advance by fractions of a pixel.
     ctx.tessellation_options_mut(|opts| {
         opts.round_text_to_pixels = false;
     });
 }
 
-/// Draw the clean desktop-native floating Glass Dock HUD, floating synced lyrics,
-/// and optional Playlist (`[P]`) & Math/DSP Inspector (`[M]`) drawers.
+/// Render the cover, lyrics and controls from the same playback clock as the scene.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_hud(
     ctx: &egui::Context,
@@ -459,65 +472,446 @@ pub fn draw_hud(
     audio: &AudioEngine,
     streaming: &mut StreamingHub,
     stream_snap: &StreamingSnapshot,
+    playback: &PlaybackSnapshot,
+    timeline: &crate::PlaybackTimeline,
     scene: &mut VisualizerScene,
     metrics: &AudioFrameMetrics,
     frame_dt: f32,
-    fps: f32,
+    _fps: f32,
 ) {
-    // Apply user-tunable UI & font scale ONLY when it actually changes (avoids per-frame layout invalidation!)
+    // Setting zoom invalidates the layout.
     let desired_zoom = scene.config.ui_scale.clamp(0.85, 1.60);
     if (ctx.zoom_factor() - desired_zoom).abs() > 1e-4 {
         ctx.set_zoom_factor(desired_zoom);
     }
-
-    // Upload new album cover ONLY when the artwork bytes actually changed (content hash):
-    // - Different album: smooth 0.48s cover crossfade + full GPU album color-infusion radial wave!
-    // - Same album (next track on same album): cover stays grounded (zero redundant animation!), only text glides!
-    let mut new_album_arrived = false;
-    let cover_key = (stream_snap.atmosphere_version << 1) | u64::from(streaming.loopback_active);
-    if cover_key != hud.loaded_cover_version {
-        hud.loaded_cover_version = cover_key;
-        let new_hash = stream_snap
-            .atmosphere
-            .thumb_rgba
-            .as_ref()
-            .map(|(w, h, rgba)| hash_cover_rgba(*w, *h, rgba))
-            .unwrap_or(0);
-        if new_hash != hud.loaded_cover_hash {
-            let had_prev = hud.loaded_cover_hash != 0;
-            hud.loaded_cover_hash = new_hash;
-            hud.prev_cover_texture = hud.cover_texture.take();
-            hud.cover_transition = 0.0;
-            if let Some((w, h, ref rgba)) = stream_snap.atmosphere.thumb_rgba {
-                let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba);
-                hud.cover_texture = Some(ctx.load_texture(
-                    format!("album_cover_{new_hash}"),
-                    color_img,
-                    egui::TextureOptions::LINEAR,
-                ));
-                if had_prev {
-                    new_album_arrived = true;
-                }
-            } else {
-                hud.cover_texture = None;
-            }
-        }
-    }
-    if hud.cover_transition < 1.0 {
-        hud.cover_transition = (hud.cover_transition + frame_dt.clamp(1e-4, 0.05) / 0.48).min(1.0);
-        if hud.cover_transition >= 1.0 {
-            hud.prev_cover_texture = None;
-        }
-    }
-    let cover_t = ease_out_cubic(hud.cover_transition);
 
     let screen = ctx.screen_rect();
     if !screen.is_finite() || screen.width() < 2.0 || screen.height() < 2.0 {
         return;
     }
 
+    update_interactions(hud, audio, playback, scene);
+    let track = NowPlaying::new(
+        playback,
+        stream_snap,
+        timeline,
+        streaming,
+        metrics.sample_rate,
+    );
+    let active_playing = track.playing;
+    // egui can request another layout pass for this same audio frame.
+    let first_pass = ctx.output(|o| o.num_completed_passes == 0);
+    let new_album_arrived = first_pass && hud.cover.update(ctx, &track, frame_dt);
+    if first_pass {
+        let cover = stream_snap
+            .atmosphere
+            .thumb_rgba
+            .as_ref()
+            .map(|_| stream_snap.atmosphere.stops);
+        let listening = track.streaming && stream_snap.track.is_none();
+        hud.logo.update(
+            frame_dt,
+            cover,
+            metrics,
+            scene.beat_pulse(),
+            active_playing || listening,
+        );
+    }
+    let cur_sec = timeline.position.unwrap_or_default();
+    let total_sec = timeline.duration.unwrap_or_default();
+
+    // Lighten the middle cover color to keep controls visible on dark artwork.
+    let raw_acc = stream_snap.atmosphere.stops[1];
+    let acc_r = ((raw_acc[0].clamp(0.0, 1.0) * 0.65 + 0.35) * 255.0) as u8;
+    let acc_g = ((raw_acc[1].clamp(0.0, 1.0) * 0.65 + 0.35) * 255.0) as u8;
+    let acc_b = ((raw_acc[2].clamp(0.0, 1.0) * 0.65 + 0.35) * 255.0) as u8;
+    let accent_col = |a: f32| -> Color32 {
+        Color32::from_rgba_unmultiplied(acc_r, acc_g, acc_b, (a.clamp(0.0, 1.0) * 255.0) as u8)
+    };
+
+    // Compute the drawer animation first so the cover and lyrics move together.
+    let dt_clamped = frame_dt.clamp(1e-4, 0.05);
+    let drawer_want = hud.drawer_open && !hud.zen_mode;
+    if drawer_want {
+        hud.drawer_alpha = (hud.drawer_alpha + dt_clamped / 0.22).min(1.0);
+    } else {
+        hud.drawer_alpha = (hud.drawer_alpha - dt_clamped / 0.42).max(0.0);
+    }
+    let da = hud.drawer_alpha.clamp(0.0, 1.0);
+    let da_eased = ease_out_cubic(((da - 0.25) / 0.75).clamp(0.0, 1.0));
+    let (_, safe_t, safe_r, safe_b) = safe_area_insets(ctx);
+    let layout = HudLayout::new(screen, da_eased, safe_t, safe_b);
+    let HudLayout {
+        is_compact,
+        is_short_landscape,
+        drawer_w,
+        avail_w,
+        ..
+    } = layout;
+    // Shift the camera to keep the active controls clear of the scene preview.
+    let drawer_right_shift = if is_compact { 0.0 } else { da_eased };
+    let in_studio = hud.drawer_open && hud.drawer_tab == DrawerTab::Studio && !hud.zen_mode;
+    let preview_elevate = in_studio
+        && matches!(
+            hud.settings_page,
+            SettingsPage::WavePhysics | SettingsPage::DspEngine | SettingsPage::AudioSync
+        );
+    let inspected_band_u = if in_studio && hud.settings_page == SettingsPage::DspEngine {
+        let denom = metrics.active_bands.saturating_sub(1).max(1) as f32;
+        Some((hud.inspected_band as f32 / denom).clamp(0.05, 0.95))
+    } else {
+        None
+    };
+    scene.set_ui_interaction_context(
+        drawer_right_shift,
+        preview_elevate,
+        hud.zen_mode,
+        inspected_band_u,
+    );
+
+    let adj_pos = timeline.lyric_pos.unwrap_or_default();
+    let stage_frame = stage::Frame {
+        title: track.title,
+        track_version: stream_snap.track_version,
+        lines: stream_snap.lyrics.stage_lines(),
+        show_lyrics: hud.show_lyrics
+            && timeline.lyric_pos.is_some()
+            && !stream_snap.lyrics.lines.is_empty(),
+        local_cues: stream_snap.local_cues.map(|cues| {
+            if hud.cover.has_album() {
+                cues
+            } else {
+                Default::default()
+            }
+        }),
+        has_track: track.has_track,
+        active_playing,
+        new_album_arrived,
+        cur_sec,
+        total_sec,
+        adj_pos,
+        bpm: metrics.estimated_bpm,
+        rms: metrics.rms,
+    };
+    let presentation = hud.stage.update(stage_frame, dt_clamped);
+    let stage::Presentation {
+        cover_alpha: sa,
+        lyrics_alpha: lyrics_vis,
+        title_progress: title_t,
+        color_ripple,
+        ref cue,
+    } = presentation;
+    match cue {
+        stage::Cue::NudgeChord => scene.nudge_cover_chord(),
+        stage::Cue::Climax => scene.trigger_climax_color_surge(),
+        stage::Cue::None => {}
+    }
+
+    if let Some(lyr_pos) = timeline.lyric_pos.filter(|_| lyrics_vis > 0.01) {
+        let version_key = (stream_snap.track_version << 1) | u64::from(track.streaming);
+        let lyr_y_offset = ((1.0 - lyrics_vis) * 16.0).round();
+        hud.lyrics_renderer.draw(
+            ctx,
+            &stream_snap.lyrics,
+            version_key,
+            lyr_pos,
+            frame_dt,
+            stream_snap.atmosphere.stops[1],
+            metrics,
+            scene.config.verbatim_lyrics,
+            scene.config.show_translation,
+            lyrics_vis,
+            lyr_y_offset,
+            avail_w,
+        );
+    }
+
+    if sa > 0.01 {
+        draw_showcase(ctx, hud, &track, streaming, layout, &presentation);
+    }
+
+    hud.glass_specs = HudGlassSpecs {
+        showcase_boost: sa,
+        color_ripple,
+        ..Default::default()
+    };
+    // Keep pointer wake independent of the dock, including in zen mode.
+    let (ptr_pos, ptr_active) = ctx.input(|i| {
+        let p = i.pointer.hover_pos().or_else(|| i.pointer.interact_pos());
+        let act = i.pointer.any_down()
+            || i.pointer.any_pressed()
+            || i.pointer.any_released()
+            || i.raw_scroll_delta.length_sq() > 0.1
+            || i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Touch { .. }));
+        (p, act)
+    });
+    let moved = match (ptr_pos, hud.last_pointer_pos) {
+        (Some(a), Some(b)) => a.distance_sq(b) > if hud.fullscreen { 16.0 } else { 2.0 },
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if moved || ptr_active {
+        hud.last_pointer_pos = ptr_pos;
+        hud.last_interaction = Instant::now();
+    }
+    let fullscreen_idle = hud.fullscreen
+        && (hud.zen_mode || !hud.drawer_open)
+        && hud.last_interaction.elapsed().as_secs_f32() >= 2.0;
+    if fullscreen_idle {
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+    }
+    if hud.zen_mode {
+        return;
+    }
+
+    if let Some(ref msg) = hud.status_toast {
+        if *msg != hud.last_toast_text {
+            hud.last_toast_text = msg.clone();
+            hud.toast_shown_at = Some(Instant::now());
+        } else if hud
+            .toast_shown_at
+            .is_some_and(|t| t.elapsed().as_secs_f32() > 3.6)
+        {
+            hud.status_toast = None;
+            hud.last_toast_text.clear();
+            hud.toast_shown_at = None;
+        }
+    }
+
+    let (dock_rect, dock_border_anchor) =
+        layout.dock_target(scene.config.dock_position, safe_t, safe_b);
+    let hovering_dock_zone = ptr_pos.is_some_and(|p| dock_rect.expand(24.0).contains(p));
+    // On smaller displays the drawer takes the space normally occupied by the dock.
+    let idle_timeout = if cfg!(target_os = "android") || is_compact || is_short_landscape {
+        6.0
+    } else {
+        3.2
+    };
+    let keep_awake = if (is_compact || is_short_landscape) && hud.drawer_open {
+        false
+    } else if hud.fullscreen {
+        // A paused song or a parked pointer should not pin controls over the cover.
+        !fullscreen_idle
+    } else {
+        hud.drawer_open
+            || !active_playing
+            || hovering_dock_zone
+            || hud.last_interaction.elapsed().as_secs_f32() < idle_timeout
+    };
+    // Wake promptly and fade out more slowly.
+    if keep_awake {
+        hud.hud_alpha = (hud.hud_alpha + dt_clamped / 0.22).min(1.0);
+    } else {
+        hud.hud_alpha = (hud.hud_alpha - dt_clamped / 0.42).max(0.0);
+    }
+
+    apply_theme(ctx, accent_col(0.65));
+    let ha = hud.hud_alpha.clamp(0.0, 1.0);
+
+    draw_toast(
+        ctx,
+        hud,
+        layout,
+        dock_rect,
+        safe_t,
+        scene.config.dock_position,
+    );
+
+    let dock_top_y = if scene.config.dock_position == DockPosition::TopCenter {
+        screen.height() - 18.0
+    } else {
+        dock_rect.top()
+    };
+    if ha > 0.004 {
+        let dock_morph = eval_droplet_morph(
+            ha,
+            dock_rect,
+            dock_border_anchor,
+            Vec2::new(56.0, 34.0),
+            26.0,
+        );
+        hud.glass_specs.dock = dock_morph.glass;
+
+        let alpha = dock_morph.content_alpha;
+        if alpha > 0.02 {
+            PlayerDock {
+                track: &track,
+                hud,
+                scene,
+                audio,
+                streaming,
+                compact: is_compact,
+                alpha,
+                title_progress: title_t,
+                accent: accent_col(alpha),
+            }
+            .show(ctx, dock_rect);
+        }
+    }
+
+    // Animate the drawer tab independently from the settings page transition.
+    let tab_target = if hud.drawer_tab == DrawerTab::Studio {
+        1.0_f32
+    } else {
+        0.0_f32
+    };
+    let tab_k = 1.0 - (-dt_clamped * 18.0).exp();
+    hud.tab_slide += (tab_target - hud.tab_slide) * tab_k;
+    if (hud.tab_slide - tab_target).abs() < 0.004 {
+        hud.tab_slide = tab_target;
+    }
+    if hud.settings_page != hud.last_settings_page {
+        hud.page_dir = if hud.settings_page == SettingsPage::Root {
+            -1.0
+        } else {
+            1.0
+        };
+        hud.page_anim = 0.0;
+        hud.last_settings_page = hud.settings_page;
+    }
+    if hud.page_anim < 1.0 {
+        hud.page_anim = (hud.page_anim + dt_clamped / 0.18).min(1.0);
+    }
+
+    let mut queue_action = None;
+    if da > 0.004 {
+        let (drawer_rect, drawer_border_anchor, drawer_droplet_sz, drawer_radius) = if is_compact {
+            let r = layout.sheet;
+            (
+                r,
+                Pos2::new(r.center().x, screen.bottom() + 10.0),
+                Vec2::new(64.0, 36.0),
+                28.0_f32,
+            )
+        } else if is_short_landscape {
+            // Short landscape screens have room for a full-height side panel.
+            let pad_r = 12.0_f32.max(safe_r + 6.0);
+            let pad_t = 12.0_f32.max(safe_t * 0.5 + 6.0);
+            let pad_b = 12.0_f32.max(safe_b * 0.5 + 6.0);
+            let drawer_h = (screen.height() - pad_t - pad_b).max(180.0).round();
+            let drawer_x = (screen.width() - drawer_w - pad_r).max(12.0).round();
+            let r = Rect::from_min_size(Pos2::new(drawer_x, pad_t), Vec2::new(drawer_w, drawer_h));
+            (
+                r,
+                Pos2::new(screen.right() + 10.0, r.center().y),
+                Vec2::new(32.0, 60.0),
+                22.0_f32,
+            )
+        } else {
+            let top_bound = if scene.config.dock_position == DockPosition::TopCenter {
+                dock_rect.bottom() + 18.0
+            } else {
+                18.0
+            };
+            let bot_bound = dock_top_y - 16.0;
+            let max_drawer_h = (bot_bound - top_bound).max(160.0).round();
+            let min_drawer_h = 280.0_f32.min(max_drawer_h);
+            let target_ratio = if screen.height() < 520.0 { 0.88 } else { 0.62 };
+            let drawer_h = (screen.height() * target_ratio)
+                .clamp(min_drawer_h, max_drawer_h)
+                .round();
+            let drawer_x = (screen.width() - drawer_w - 18.0).max(12.0).round();
+            let drawer_y = (top_bound + ((bot_bound - top_bound) - drawer_h) * 0.5)
+                .max(top_bound)
+                .round();
+            let r =
+                Rect::from_min_size(Pos2::new(drawer_x, drawer_y), Vec2::new(drawer_w, drawer_h));
+            (
+                r,
+                Pos2::new(screen.right() + 10.0, r.center().y),
+                Vec2::new(38.0, 56.0),
+                26.0_f32,
+            )
+        };
+
+        let drawer_morph = eval_droplet_morph(
+            da,
+            drawer_rect,
+            drawer_border_anchor,
+            drawer_droplet_sz,
+            drawer_radius,
+        );
+        hud.glass_specs.drawer = drawer_morph.glass;
+
+        let da_ui = drawer_morph.content_alpha;
+        if da_ui > 0.02 {
+            let da = da_ui;
+            let drawer_inner = drawer_rect.shrink(16.0);
+
+            egui::Area::new(egui::Id::new("arualis_floating_control_center"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(drawer_rect.min)
+                .default_size(drawer_rect.size())
+                .show(ctx, |ui| {
+                    ui.set_clip_rect(drawer_rect);
+                    let _ = ui.allocate_exact_size(drawer_rect.size(), Sense::hover());
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(drawer_inner), |ui| {
+                        ui.set_clip_rect(drawer_inner);
+                        ui.set_opacity(da);
+
+                        draw_drawer_header(ui, hud, is_compact, drawer_inner.width(), da);
+                        match hud.drawer_tab {
+                            DrawerTab::Queue => {
+                                let sample_rate = if track.streaming {
+                                    metrics.sample_rate
+                                } else {
+                                    playback.track_sr as f32
+                                };
+                                queue_action = queue::draw(
+                                    ui,
+                                    playback,
+                                    track.streaming,
+                                    sample_rate,
+                                    accent_col(1.0),
+                                );
+                            }
+                            DrawerTab::Studio => {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("studio_settings")
+                                    .max_width(drawer_inner.width())
+                                    .max_height((drawer_inner.height() - 48.0).max(120.0))
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(drawer_inner.width() - 8.0);
+                                        let p_t = ease_out_cubic(hud.page_anim.clamp(0.0, 1.0));
+                                        ui.set_opacity(
+                                            (da_eased * (0.25 + 0.75 * p_t)).clamp(0.0, 1.0),
+                                        );
+                                        let indent =
+                                            ((1.0 - p_t) * 10.0 * hud.page_dir.max(0.0)).round();
+                                        if indent > 0.5 {
+                                            ui.add_space(indent * 0.25);
+                                        }
+                                        inspector::draw_math_inspector(
+                                            ui,
+                                            hud,
+                                            audio,
+                                            scene,
+                                            metrics,
+                                            accent_col(da_eased),
+                                        );
+                                    });
+                            }
+                        }
+                    });
+                });
+        }
+    }
+    if let Some(action) = queue_action {
+        action.apply(hud, audio, streaming);
+    }
+}
+
+fn update_interactions(
+    hud: &mut HudState,
+    audio: &AudioEngine,
+    playback: &PlaybackSnapshot,
+    scene: &mut VisualizerScene,
+) {
     // Auto-stop the calibration metronome if the user leaves the AudioSync subpage or closes the drawer
-    let (cal_active, _, cal_tick_count, cal_beat_in_bar) = audio.calibration_tick_info();
+    let (cal_active, cal_tick_count, cal_beat_in_bar) = playback.calibration;
     if (!hud.drawer_open
         || hud.drawer_tab != DrawerTab::Studio
         || hud.settings_page != SettingsPage::AudioSync)
@@ -531,7 +925,6 @@ pub fn draw_hud(
         scene.trigger_calibration_beat(cal_beat_in_bar);
     }
 
-    // Trigger radial color-infusion ripple from the right settings drawer whenever user switches palette
     if let Some(prev_pal) = hud.last_palette_seen {
         if prev_pal != scene.config.palette {
             hud.stage.palette_changed();
@@ -540,7 +933,7 @@ pub fn draw_hud(
     }
     hud.last_palette_seen = Some(scene.config.palette);
 
-    // Detect wave/optical parameter tweaks while idle -> inject throttled virtual pluck wave!
+    // Throttle wave previews while a slider is dragged.
     {
         let mut h: u64 = 0xcbf29ce484222325;
         for bits in [
@@ -566,654 +959,333 @@ pub fn draw_hud(
         }
         hud.last_param_hash = h;
     }
-    let is_streaming = streaming.loopback_active;
+}
 
-    let need_playlist = hud.drawer_open && hud.drawer_tab == DrawerTab::Queue;
-    let (
-        playing,
-        mut volume,
-        playlist_titles,
-        playlist_len,
-        local_title,
-        local_artist,
-        current_track,
-        playhead,
-        total_samples,
-        track_sr,
-        local_pos_smooth,
-    ) = {
-        let ctrl = audio.lock_control();
-        let len = ctrl.playlist.len();
-        let titles: Vec<String> = if need_playlist {
-            ctrl.playlist
-                .iter()
-                .map(|t| format!("{}  ({:.1} kHz)", t.title, t.sample_rate as f32 / 1000.0))
-                .collect()
+#[derive(Clone, Copy)]
+struct HudLayout {
+    screen: Rect,
+    sheet: Rect,
+    is_compact: bool,
+    is_short_landscape: bool,
+    drawer_w: f32,
+    avail_w: f32,
+}
+
+impl HudLayout {
+    fn new(screen: Rect, da_eased: f32, safe_t: f32, safe_b: f32) -> Self {
+        let is_compact = screen.width() < 560.0
+            || (screen.width() < 760.0 && screen.width() < screen.height() * 0.80);
+        let is_short_landscape = !is_compact && screen.height() < 500.0;
+
+        let drawer_w = if is_compact {
+            (screen.width() - 20.0).max(260.0).round()
+        } else if is_short_landscape {
+            (screen.width() * 0.42)
+                .clamp(290.0, 360.0)
+                .min((screen.width() - 48.0).max(260.0))
+                .round()
         } else {
-            Vec::new()
+            (screen.width() * 0.28)
+                .clamp(336.0, 396.0)
+                .min((screen.width() - 36.0).max(280.0))
+                .round()
         };
-        let track = ctrl.active_track.clone();
-        let entry = ctrl.playlist.get(ctrl.current_track);
-        let l_title = track
-            .as_ref()
-            .map(|t| t.title.clone())
-            .or_else(|| entry.map(|e| e.title.clone()))
-            .unwrap_or_default();
-        let l_artist = if ctrl.loading_track && track.is_none() {
-            "正在解码...".to_string()
+        let avail_w = if is_compact {
+            screen.width()
         } else {
-            track
-                .as_ref()
-                .map(|t| t.artist.clone())
-                .or_else(|| entry.map(|e| e.artist.clone()))
-                .unwrap_or_default()
+            (screen.width() - da_eased * (drawer_w + 26.0)).max(360.0)
         };
-        let total = track.as_ref().map(|t| t.samples.len()).unwrap_or(0);
-        let sr = track
-            .as_ref()
-            .map(|t| t.sample_rate)
-            .or_else(|| entry.map(|e| e.sample_rate))
-            .unwrap_or(48_000);
-        let smooth_pos = track.as_ref().map(|tr| {
-            let base = ctrl.playhead_sample as f64 / tr.sample_rate.max(1) as f64;
-            if ctrl.playing {
-                (base + ctrl.playhead_updated_at.elapsed().as_secs_f64().min(0.08))
-                    .min(tr.duration_sec())
-            } else {
-                base
+
+        let sheet = if is_compact {
+            let bot_pad = 12.0_f32.max(safe_b + 6.0);
+            let top_pad = 20.0_f32.max(safe_t + 12.0);
+            let sheet_h = (screen.height() * 0.64)
+                .clamp(280.0, 560.0)
+                .min((screen.height() - top_pad - bot_pad).max(220.0))
+                .round();
+            let sheet_x = ((screen.width() - drawer_w) * 0.5).round();
+            let sheet_y = (screen.height() - sheet_h - bot_pad).max(top_pad).round();
+            Rect::from_min_size(Pos2::new(sheet_x, sheet_y), Vec2::new(drawer_w, sheet_h))
+        } else {
+            Rect::NOTHING
+        };
+        Self {
+            screen,
+            sheet,
+            is_compact,
+            is_short_landscape,
+            drawer_w,
+            avail_w,
+        }
+    }
+
+    fn dock_target(self, position: DockPosition, safe_t: f32, safe_b: f32) -> (Rect, Pos2) {
+        let Self {
+            screen,
+            is_compact,
+            is_short_landscape,
+            ..
+        } = self;
+        let dock_h = if is_compact {
+            136.0_f32
+        } else if is_short_landscape {
+            82.0_f32
+        } else {
+            86.0_f32
+        };
+        let dock_w = if is_compact {
+            (screen.width() - 24.0).max(260.0).round()
+        } else if is_short_landscape {
+            (screen.width() * 0.76)
+                .clamp(520.0, 660.0)
+                .min((screen.width() - 32.0).max(320.0))
+                .round()
+        } else {
+            (screen.width() * 0.56)
+                .clamp(520.0, 720.0)
+                .min((screen.width() - 36.0).max(320.0))
+                .round()
+        };
+        let (dock_x, dock_y, dock_border_anchor) = if is_compact {
+            let x = ((screen.width() - dock_w) * 0.5).round();
+            let y = (screen.height() - dock_h - 16.0_f32.max(safe_b + 8.0)).round();
+            (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
+        } else if is_short_landscape {
+            let x = ((screen.width() - dock_w) * 0.5).round();
+            let y = (screen.height() - dock_h - 10.0_f32.max(safe_b * 0.5 + 8.0))
+                .max(10.0_f32.max(safe_t * 0.5 + 6.0))
+                .round();
+            (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
+        } else {
+            match position {
+                DockPosition::BottomCenter => {
+                    let x = ((screen.width() - dock_w) * 0.5).round();
+                    let y = (screen.height() - dock_h - 20.0).round();
+                    (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
+                }
+                DockPosition::BottomRaised => {
+                    let x = ((screen.width() - dock_w) * 0.5).round();
+                    let y = (screen.height() - dock_h - 92.0).max(20.0).round();
+                    (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
+                }
+                DockPosition::TopCenter => {
+                    let x = ((screen.width() - dock_w) * 0.5).round();
+                    let y = 20.0_f32;
+                    (x, y, Pos2::new(x + dock_w * 0.5, -10.0))
+                }
+                DockPosition::BottomLeft => {
+                    let x = 22.0_f32;
+                    let y = (screen.height() - dock_h - 22.0).round();
+                    (x, y, Pos2::new(-10.0, y + dock_h * 0.5))
+                }
+                DockPosition::BottomRight => {
+                    let x = (screen.width() - dock_w - 22.0).max(18.0).round();
+                    let y = (screen.height() - dock_h - 22.0).round();
+                    (x, y, Pos2::new(screen.right() + 10.0, y + dock_h * 0.5))
+                }
             }
-        });
-        (
-            ctrl.playing,
-            ctrl.volume,
-            titles,
-            len,
-            l_title,
-            l_artist,
-            ctrl.current_track,
-            ctrl.playhead_sample,
-            total,
-            sr,
-            smooth_pos,
-        )
-    };
-
-    // Unified playback & identity snapshot shared by Lyrics, Cinematic Showcase, and Floating Dock
-    let active_playing = if is_streaming {
-        stream_snap.track.as_ref().map(|t| t.is_playing).unwrap_or(false)
-    } else {
-        playing
-    };
-    let (cur_sec, total_sec, progress) = if is_streaming {
-        if let Some(ref tr) = stream_snap.track {
-            let p = tr.interpolated_position();
-            let frac = if tr.length_sec > 0.1 {
-                (p / tr.length_sec).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            (p, tr.length_sec, frac)
-        } else {
-            (0.0, 0.0, 0.0)
-        }
-    } else {
-        let sr = track_sr.max(1) as f64;
-        let c = local_pos_smooth.unwrap_or(playhead as f64 / sr);
-        let tot = total_samples as f64 / sr;
-        let frac = if total_samples > 0 {
-            (playhead as f32 / total_samples as f32).clamp(0.0, 1.0)
-        } else {
-            0.0
         };
-        (c, tot, frac)
-    };
-    let (title_txt, sub_txt, has_track) = if is_streaming {
-        if let Some(ref tr) = stream_snap.track {
-            let sub = if tr.artist.is_empty() {
-                format!("{} · {:.1} kHz", tr.player_name, metrics.sample_rate / 1000.0)
-            } else {
-                format!("{} · {}", tr.artist, tr.player_name)
-            };
-            (tr.title.clone(), sub, !tr.title.is_empty())
-        } else {
-            ("等待播放器".to_string(), streaming.loopback_status.clone(), false)
-        }
-    } else if !local_title.is_empty() {
-        let sub = if local_artist.is_empty() {
-            format!("本地无损 · {:.1} kHz", track_sr as f32 / 1000.0)
-        } else {
-            format!("{} · {:.1} kHz", local_artist, track_sr as f32 / 1000.0)
-        };
-        (local_title.clone(), sub, true)
-    } else {
-        #[cfg(target_os = "android")]
-        let hint = "点击右侧设置导入音频或开启监听".to_string();
-        #[cfg(not(target_os = "android"))]
-        let hint = "拖入音频文件或开启监听".to_string();
-        ("Arualis".to_string(), hint, false)
-    };
-
-    // Cover-adaptive pearlescent accent color (zero hard-coded cyan-blue!)
-    let raw_acc = stream_snap.atmosphere.stops[1];
-    let acc_r = ((raw_acc[0].clamp(0.0, 1.0) * 0.65 + 0.35) * 255.0) as u8;
-    let acc_g = ((raw_acc[1].clamp(0.0, 1.0) * 0.65 + 0.35) * 255.0) as u8;
-    let acc_b = ((raw_acc[2].clamp(0.0, 1.0) * 0.65 + 0.35) * 255.0) as u8;
-    let accent_col = |a: f32| -> Color32 {
-        Color32::from_rgba_unmultiplied(acc_r, acc_g, acc_b, (a.clamp(0.0, 1.0) * 255.0) as u8)
-    };
-
-    // Responsive Desktop vs Mobile/Narrow-Window layout detection (foundation for mobile port!)
-    // Dragging the desktop window narrow (< 560pt or portrait aspect) switches seamlessly to Mobile UI.
-    let is_compact = screen.width() < 560.0
-        || (screen.width() < 760.0 && screen.width() < screen.height() * 0.80);
-    let is_short_landscape = !is_compact && screen.height() < 500.0;
-
-    // Compute drawer two-phase droplet morph progress up front (snappy open 0.26s, graceful close 0.46s)
-    // so BOTH the sky Album Showcase AND Lyrics smoothly glide aside on desktop!
-    let dt_clamped = frame_dt.clamp(1e-4, 0.05);
-    let drawer_want = hud.drawer_open && !hud.zen_mode;
-    if drawer_want {
-        hud.drawer_alpha = (hud.drawer_alpha + dt_clamped / 0.22).min(1.0);
-    } else {
-        hud.drawer_alpha = (hud.drawer_alpha - dt_clamped / 0.42).max(0.0);
+        let dock_rect = Rect::from_min_size(Pos2::new(dock_x, dock_y), Vec2::new(dock_w, dock_h));
+        (dock_rect, dock_border_anchor)
     }
-    let da = hud.drawer_alpha.clamp(0.0, 1.0);
-    let da_eased = ease_out_cubic(((da - 0.25) / 0.75).clamp(0.0, 1.0));
-    let drawer_w = if is_compact {
-        (screen.width() - 20.0).max(260.0).round()
-    } else if is_short_landscape {
-        (screen.width() * 0.42)
-            .clamp(290.0, 360.0)
-            .min((screen.width() - 48.0).max(260.0))
-            .round()
-    } else {
-        (screen.width() * 0.28)
-            .clamp(336.0, 396.0)
-            .min((screen.width() - 36.0).max(280.0))
-            .round()
-    };
-    let avail_w = if is_compact {
-        screen.width()
-    } else {
-        (screen.width() - da_eased * (drawer_w + 26.0)).max(360.0)
-    };
+}
 
-    // Feed continuous UI context to the 3D optical sea & critically-damped camera gimbal
-    let drawer_right_shift = if is_compact { 0.0 } else { da_eased };
-    let in_studio = hud.drawer_open && hud.drawer_tab == DrawerTab::Studio && !hud.zen_mode;
-    let preview_elevate = in_studio
-        && matches!(
-            hud.settings_page,
-            SettingsPage::WavePhysics | SettingsPage::DspEngine | SettingsPage::AudioSync
+fn draw_showcase(
+    ctx: &egui::Context,
+    hud: &mut HudState,
+    track: &NowPlaying<'_>,
+    _streaming: &StreamingHub,
+    layout: HudLayout,
+    presentation: &stage::Presentation,
+) {
+    let HudLayout {
+        screen,
+        is_compact,
+        is_short_landscape,
+        avail_w,
+        ..
+    } = layout;
+    let sa = presentation.cover_alpha;
+    let title_t = presentation.title_progress;
+    let lift_y = ((1.0 - sa) * -14.0).round();
+    let sheet_open = ease_out_cubic(hud.drawer_alpha);
+    let mut draw_art = |ui: &mut egui::Ui, size, radius| {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(track.cover_hint());
+        hud.cover.paint(
+            ui,
+            if response.hovered() {
+                rect.expand(1.5)
+            } else {
+                rect
+            },
+            radius,
+            cover::Placement::Showcase,
+            sa,
         );
-    let inspected_band_u = if in_studio && hud.settings_page == SettingsPage::DspEngine {
-        let denom = metrics.active_bands.saturating_sub(1).max(1) as f32;
-        Some((hud.inspected_band as f32 / denom).clamp(0.05, 0.95))
-    } else {
-        None
-    };
-    scene.set_ui_interaction_context(
-        drawer_right_shift,
-        preview_elevate,
-        hud.zen_mode,
-        inspected_band_u,
-    );
-
-    let audio_delay_sec = scene.config.audio_sync_delay_ms.clamp(0.0, 500.0) as f64 / 1000.0;
-    let adj_pos = (cur_sec - audio_delay_sec + scene.config.lyric_offset_sec as f64).max(0.0);
-    let stage_frame = stage::Frame {
-        title: &title_txt,
-        track_version: stream_snap.track_version,
-        lines: stream_snap.lyrics.stage_lines(),
-        show_lyrics: hud.show_lyrics && !stream_snap.lyrics.lines.is_empty(),
-        local_cues: stream_snap.local_cues.map(|cues| {
-            if hud.cover_texture.is_some() { cues } else { Default::default() }
-        }),
-        has_track,
-        active_playing,
-        new_album_arrived,
-        cur_sec,
-        total_sec,
-        adj_pos,
-        bpm: metrics.estimated_bpm,
-        rms: metrics.rms,
-    };
-    let stage::Presentation {
-        cover_alpha: sa,
-        lyrics_alpha: lyrics_vis,
-        title_progress: title_t,
-        color_ripple,
-        cue,
-    } = hud.stage.update(stage_frame, dt_clamped);
-    match cue {
-        stage::Cue::NudgeChord => scene.nudge_cover_chord(),
-        stage::Cue::Climax => scene.trigger_climax_color_surge(),
-        stage::Cue::None => {}
-    }
-
-    // AMLL-style Spring-Physics Floating Lyrics (unified with Album Showcase handoff!)
-    if lyrics_vis > 0.01 {
-        let pos_opt = if is_streaming {
-            stream_snap.track.as_ref().map(|tr| tr.interpolated_position())
-        } else {
-            local_pos_smooth
-        };
-        if let Some(pos) = pos_opt {
-            let lyr_pos = (pos + scene.config.lyric_offset_sec as f64).max(0.0);
-            let version_key =
-                (stream_snap.track_version << 1) | u64::from(is_streaming);
-            let lyr_y_offset = ((1.0 - lyrics_vis) * 16.0).round();
-            hud.lyrics_renderer.draw(
-                ctx,
-                &stream_snap.lyrics,
-                version_key,
-                lyr_pos,
-                frame_dt,
-                stream_snap.atmosphere.stops[1],
-                metrics,
-                scene.config.verbatim_lyrics,
-                scene.config.show_translation,
-                lyrics_vis,
-                lyr_y_offset,
-                avail_w,
-            );
+        if response.clicked() {
+            #[cfg(target_os = "android")]
+            {
+                hud.last_interaction = Instant::now();
+            }
+            #[cfg(not(target_os = "android"))]
+            track.open_source(hud, _streaming);
+        } else if response.secondary_clicked() {
+            track.copy_info(hud, ctx, track.artist);
         }
-    }
-
-    // Draw Borderless Gallery Album Showcase (unified with Lyrics handoff!):
-    // - Desktop: Horizontal split (large left sleeve + right Title & Artist)
-    // - Mobile / Narrow Portrait: Vertical centered sleeve + crisp Title & Artist underneath!
-    if sa > 0.01 {
-        let lift_y = ((1.0 - sa) * -14.0).round();
-        let showcase_artist = if is_streaming {
-            stream_snap
-                .track
-                .as_ref()
-                .map(|tr| {
-                    if tr.artist.is_empty() {
-                        tr.player_name.clone()
-                    } else {
-                        tr.artist.clone()
-                    }
-                })
-                .unwrap_or_default()
+    };
+    if is_compact {
+        let stage_y = (screen.height() * 0.08).clamp(32.0, 96.0).round() + lift_y;
+        // The bottom sheet is composited behind the HUD. Keep artwork and
+        // titles clear of its controls even with a large UI scale.
+        let full = (screen.width() * 0.56).clamp(148.0, 236.0).round();
+        let room = (layout.sheet.top() - stage_y - 12.0).max(0.0);
+        let cover_sz = egui::lerp(full..=full.min(room), sheet_open).round();
+        if cover_sz < 1.0 {
+            return;
+        }
+        let title_alpha = if room < full + 92.0 {
+            1.0 - sheet_open
         } else {
-            local_artist.clone()
+            1.0
         };
+        let stage_w = (screen.width() - 32.0).max(240.0).round();
+        let stage_h = cover_sz + 92.0 * title_alpha;
+        let stage_x = ((screen.width() - stage_w) * 0.5).round();
+        let stage_rect =
+            Rect::from_min_size(Pos2::new(stage_x, stage_y), Vec2::new(stage_w, stage_h));
 
-        let mut cover_clicked = false;
-        let mut cover_right_clicked = false;
-
-        if is_compact {
-            let cover_sz = (screen.width() * 0.56).clamp(148.0, 236.0).round();
-            let stage_w = (screen.width() - 32.0).max(240.0).round();
-            let stage_h = (cover_sz + 92.0).round();
-            let stage_x = ((screen.width() - stage_w) * 0.5).round();
-            let stage_y = (screen.height() * 0.08).clamp(32.0, 96.0).round() + lift_y;
-            let stage_rect =
-                Rect::from_min_size(Pos2::new(stage_x, stage_y), Vec2::new(stage_w, stage_h));
-
-            egui::Area::new(egui::Id::new("arualis_album_showcase"))
-                .order(egui::Order::Background)
-                .fixed_pos(stage_rect.min)
-                .default_size(stage_rect.size())
-                .show(ctx, |ui| {
+        egui::Area::new(egui::Id::new("arualis_album_showcase"))
+            .order(egui::Order::Background)
+            .fixed_pos(stage_rect.min)
+            .default_size(stage_rect.size())
+            .show(ctx, |ui| {
+                ui.set_clip_rect(stage_rect);
+                let _ = ui.allocate_exact_size(stage_rect.size(), Sense::hover());
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(stage_rect), |ui| {
                     ui.set_clip_rect(stage_rect);
-                    let _ = ui.allocate_exact_size(stage_rect.size(), Sense::hover());
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(stage_rect), |ui| {
-                        ui.set_clip_rect(stage_rect);
-                        ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            let (cover_rect, cover_resp) =
-                                ui.allocate_exact_size(Vec2::splat(cover_sz), Sense::click());
-                            let cover_resp = cover_resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(if is_streaming {
-                                    "左键：唤起媒体播放器\n右键：复制曲目信息"
-                                } else {
-                                    "左键：打开播放队列\n右键：复制曲目信息"
-                                });
-                            let draw_rect = if cover_resp.hovered() {
-                                cover_rect.expand(1.5)
-                            } else {
-                                cover_rect
-                            };
-                            paint_crossfade_cover(
-                                ui,
-                                draw_rect,
-                                22,
-                                hud.cover_texture.as_ref(),
-                                hud.prev_cover_texture.as_ref(),
-                                cover_t,
-                                sa,
-                                accent_col(sa),
-                            );
-                            if cover_resp.clicked() {
-                                cover_clicked = true;
-                            } else if cover_resp.secondary_clicked() {
-                                cover_right_clicked = true;
-                            }
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        draw_art(ui, cover_sz, 22);
 
-                            let txt_a = sa * title_t;
-                            ui.add_space(14.0 + ((1.0 - title_t) * 6.0).round());
+                        if title_alpha <= 0.0 {
+                            return;
+                        }
+                        let txt_a = sa * title_t * title_alpha;
+                        ui.add_space(14.0 + ((1.0 - title_t) * 6.0).round());
+                        ui.add(
+                            egui::Label::new(RichText::new(track.title).size(19.5).strong().color(
+                                Color32::from_rgba_unmultiplied(
+                                    250,
+                                    252,
+                                    255,
+                                    (txt_a * 250.0) as u8,
+                                ),
+                            ))
+                            .wrap(),
+                        );
+                        if !track.artist.is_empty() {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(track.artist).size(13.5).color(
+                                    Color32::from_rgba_unmultiplied(
+                                        222,
+                                        230,
+                                        244,
+                                        (txt_a * 185.0) as u8,
+                                    ),
+                                ))
+                                .wrap(),
+                            );
+                        }
+                    });
+                });
+            });
+    } else {
+        let cover_sz = if is_short_landscape {
+            (screen.height() * 0.34)
+                .clamp(96.0, 140.0)
+                .min((avail_w * 0.30).max(96.0))
+                .round()
+        } else {
+            (screen.height() * 0.29)
+                .clamp(180.0, 260.0)
+                .min((avail_w * 0.36).max(140.0))
+                .round()
+        };
+        let stage_w = (avail_w * 0.78)
+            .clamp(300.0, 740.0)
+            .min((avail_w - 32.0).max(280.0))
+            .round();
+        let stage_h = (cover_sz + 24.0).round();
+        let stage_x = ((avail_w - stage_w) * 0.5).max(16.0).round();
+        let stage_y = if is_short_landscape {
+            (screen.height() * 0.08).clamp(16.0, 34.0).round() + lift_y
+        } else {
+            (screen.height() * 0.12).clamp(44.0, 124.0).round() + lift_y
+        };
+        let stage_rect =
+            Rect::from_min_size(Pos2::new(stage_x, stage_y), Vec2::new(stage_w, stage_h));
+
+        egui::Area::new(egui::Id::new("arualis_album_showcase"))
+            .order(egui::Order::Background)
+            .fixed_pos(stage_rect.min)
+            .default_size(stage_rect.size())
+            .show(ctx, |ui| {
+                ui.set_clip_rect(stage_rect);
+                let _ = ui.allocate_exact_size(stage_rect.size(), Sense::hover());
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(stage_rect), |ui| {
+                    ui.set_clip_rect(stage_rect);
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 30.0;
+
+                        draw_art(ui, cover_sz, 24);
+
+                        let info_w = (stage_w - cover_sz - 34.0).max(150.0);
+                        let txt_a = sa * title_t;
+                        let txt_slide = ((1.0 - title_t) * 8.0).round();
+                        ui.vertical(|ui| {
+                            ui.set_width(info_w);
+                            ui.set_max_width(info_w);
+                            ui.add_space((cover_sz * 0.26).round() + txt_slide);
+                            ui.spacing_mut().item_spacing.y = 10.0;
+
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&title_txt)
-                                        .size(19.5)
-                                        .strong()
-                                        .color(Color32::from_rgba_unmultiplied(
+                                    RichText::new(track.title).size(26.0).strong().color(
+                                        Color32::from_rgba_unmultiplied(
                                             250,
                                             252,
                                             255,
                                             (txt_a * 250.0) as u8,
-                                        )),
+                                        ),
+                                    ),
                                 )
                                 .wrap(),
                             );
-                            if !showcase_artist.is_empty() {
-                                ui.add_space(4.0);
+                            if !track.artist.is_empty() {
                                 ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&showcase_artist)
-                                            .size(13.5)
-                                            .color(Color32::from_rgba_unmultiplied(
-                                                222,
-                                                230,
-                                                244,
-                                                (txt_a * 185.0) as u8,
-                                            )),
-                                    )
+                                    egui::Label::new(RichText::new(track.artist).size(15.5).color(
+                                        Color32::from_rgba_unmultiplied(
+                                            222,
+                                            230,
+                                            244,
+                                            (txt_a * 185.0) as u8,
+                                        ),
+                                    ))
                                     .wrap(),
                                 );
                             }
                         });
                     });
                 });
-        } else {
-            let cover_sz = if is_short_landscape {
-                (screen.height() * 0.34)
-                    .clamp(96.0, 140.0)
-                    .min((avail_w * 0.30).max(96.0))
-                    .round()
-            } else {
-                (screen.height() * 0.29)
-                    .clamp(180.0, 260.0)
-                    .min((avail_w * 0.36).max(140.0))
-                    .round()
-            };
-            let stage_w = (avail_w * 0.78)
-                .clamp(300.0, 740.0)
-                .min((avail_w - 32.0).max(280.0))
-                .round();
-            let stage_h = (cover_sz + 24.0).round();
-            let stage_x = ((avail_w - stage_w) * 0.5).max(16.0).round();
-            let stage_y = if is_short_landscape {
-                (screen.height() * 0.08).clamp(16.0, 34.0).round() + lift_y
-            } else {
-                (screen.height() * 0.12).clamp(44.0, 124.0).round() + lift_y
-            };
-            let stage_rect =
-                Rect::from_min_size(Pos2::new(stage_x, stage_y), Vec2::new(stage_w, stage_h));
-
-            egui::Area::new(egui::Id::new("arualis_album_showcase"))
-                .order(egui::Order::Background)
-                .fixed_pos(stage_rect.min)
-                .default_size(stage_rect.size())
-                .show(ctx, |ui| {
-                    ui.set_clip_rect(stage_rect);
-                    let _ = ui.allocate_exact_size(stage_rect.size(), Sense::hover());
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(stage_rect), |ui| {
-                        ui.set_clip_rect(stage_rect);
-                        ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 30.0;
-
-                            // LEFT: Large commanding borderless 512px HD rounded album sleeve
-                            let (cover_rect, cover_resp) =
-                                ui.allocate_exact_size(Vec2::splat(cover_sz), Sense::click());
-                            let cover_resp = cover_resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(if is_streaming {
-                                    "左键：唤起媒体播放器\n右键：复制曲目信息"
-                                } else {
-                                    "左键：打开播放队列\n右键：复制曲目信息"
-                                });
-                            let draw_rect = if cover_resp.hovered() {
-                                cover_rect.expand(1.5)
-                            } else {
-                                cover_rect
-                            };
-                            paint_crossfade_cover(
-                                ui,
-                                draw_rect,
-                                24,
-                                hud.cover_texture.as_ref(),
-                                hud.prev_cover_texture.as_ref(),
-                                cover_t,
-                                sa,
-                                accent_col(sa),
-                            );
-                            if cover_resp.clicked() {
-                                cover_clicked = true;
-                            } else if cover_resp.secondary_clicked() {
-                                cover_right_clicked = true;
-                            }
-
-                            // RIGHT: Pure poetic Title + Artist (smooth text-only glide on same-album track change!)
-                            let info_w = (stage_w - cover_sz - 34.0).max(150.0);
-                            let txt_a = sa * title_t;
-                            let txt_slide = ((1.0 - title_t) * 8.0).round();
-                            ui.vertical(|ui| {
-                                ui.set_width(info_w);
-                                ui.set_max_width(info_w);
-                                ui.add_space((cover_sz * 0.26).round() + txt_slide);
-                                ui.spacing_mut().item_spacing.y = 10.0;
-
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&title_txt)
-                                            .size(26.0)
-                                            .strong()
-                                            .color(Color32::from_rgba_unmultiplied(
-                                                250,
-                                                252,
-                                                255,
-                                                (txt_a * 250.0) as u8,
-                                            )),
-                                    )
-                                    .wrap(),
-                                );
-                                if !showcase_artist.is_empty() {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&showcase_artist)
-                                                .size(15.5)
-                                                .color(Color32::from_rgba_unmultiplied(
-                                                    222,
-                                                    230,
-                                                    244,
-                                                    (txt_a * 185.0) as u8,
-                                                )),
-                                        )
-                                        .wrap(),
-                                    );
-                                }
-                            });
-                        });
-                    });
-                });
-        }
-        if cover_clicked {
-            #[cfg(target_os = "android")]
-            {
-                // On touchscreens, tapping the large upper album showcase wakes the dock instead
-                // of abruptly jumping out of Arualis into another app by accident.
-                hud.last_interaction = Instant::now();
-            }
-            #[cfg(not(target_os = "android"))]
-            if is_streaming {
-                streaming.send_command(MprisCommand::Raise);
-                let name = stream_snap
-                    .track
-                    .as_ref()
-                    .map(|t| t.player_name.as_str())
-                    .unwrap_or("播放器");
-                hud.status_toast = Some(format!("已唤起 {name}"));
-            } else {
-                hud.toggle_drawer(DrawerTab::Queue);
-            }
-        } else if cover_right_clicked && has_track {
-            let copy_str = if showcase_artist.is_empty() {
-                title_txt.clone()
-            } else {
-                format!("{title_txt} - {showcase_artist}")
-            };
-            ctx.copy_text(copy_str);
-            hud.status_toast = Some("已复制曲目信息".to_string());
-        }
+            });
     }
+}
 
-    hud.glass_specs = HudGlassSpecs {
-        showcase_boost: sa,
-        color_ripple,
-        ..Default::default()
-    };
-    // Keep pointer wake independent of the dock, including in zen mode.
-    let (ptr_pos, ptr_active) = ctx.input(|i| {
-        let p = i.pointer.hover_pos().or_else(|| i.pointer.interact_pos());
-        let act = i.pointer.any_down()
-            || i.pointer.any_pressed()
-            || i.pointer.any_released()
-            || i.raw_scroll_delta.length_sq() > 0.1
-            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
-        (p, act)
-    });
-    let moved = match (ptr_pos, hud.last_pointer_pos) {
-        (Some(a), Some(b)) => a.distance_sq(b) > if hud.fullscreen { 16.0 } else { 2.0 },
-        (Some(_), None) => true,
-        _ => false,
-    };
-    if moved || ptr_active {
-        hud.last_pointer_pos = ptr_pos;
-        hud.last_interaction = Instant::now();
-    }
-    let fullscreen_idle = hud.fullscreen
-        && (hud.zen_mode || !hud.drawer_open)
-        && hud.last_interaction.elapsed().as_secs_f32() >= 2.0;
-    if fullscreen_idle {
-        ctx.set_cursor_icon(egui::CursorIcon::None);
-    }
-    if hud.zen_mode {
-        return;
-    }
-
-    // Track toast expiration (auto-dismiss after 3.6s so chrome stays spotless)
-    if let Some(ref msg) = hud.status_toast {
-        if *msg != hud.last_toast_text {
-            hud.last_toast_text = msg.clone();
-            hud.toast_shown_at = Some(Instant::now());
-        } else if hud
-            .toast_shown_at
-            .is_some_and(|t| t.elapsed().as_secs_f32() > 3.6)
-        {
-            hud.status_toast = None;
-            hud.last_toast_text.clear();
-            hud.toast_shown_at = None;
-        }
-    }
-
-    // Compute floating dock target rect & border droplet anchor from Desktop DockPosition or Mobile Compact layout
-    let dock_h = if is_compact {
-        136.0_f32
-    } else if is_short_landscape {
-        82.0_f32
-    } else {
-        86.0_f32
-    };
-    let dock_w = if is_compact {
-        (screen.width() - 24.0).max(260.0).round()
-    } else if is_short_landscape {
-        (screen.width() * 0.76)
-            .clamp(520.0, 660.0)
-            .min((screen.width() - 32.0).max(320.0))
-            .round()
-    } else {
-        (screen.width() * 0.56)
-            .clamp(520.0, 720.0)
-            .min((screen.width() - 36.0).max(320.0))
-            .round()
-    };
-    let (safe_l, safe_t, safe_r, safe_b) = safe_area_insets(ctx);
-    let _ = safe_l;
-    let (dock_x, dock_y, dock_border_anchor) = if is_compact {
-        let x = ((screen.width() - dock_w) * 0.5).round();
-        let y = (screen.height() - dock_h - 16.0_f32.max(safe_b + 8.0)).round();
-        (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
-    } else if is_short_landscape {
-        let x = ((screen.width() - dock_w) * 0.5).round();
-        let y = (screen.height() - dock_h - 10.0_f32.max(safe_b * 0.5 + 8.0))
-            .max(10.0_f32.max(safe_t * 0.5 + 6.0))
-            .round();
-        (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
-    } else {
-        match scene.config.dock_position {
-            DockPosition::BottomCenter => {
-                let x = ((screen.width() - dock_w) * 0.5).round();
-                let y = (screen.height() - dock_h - 20.0).round();
-                (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
-            }
-            DockPosition::BottomRaised => {
-                let x = ((screen.width() - dock_w) * 0.5).round();
-                let y = (screen.height() - dock_h - 92.0).max(20.0).round();
-                (x, y, Pos2::new(x + dock_w * 0.5, screen.bottom() + 10.0))
-            }
-            DockPosition::TopCenter => {
-                let x = ((screen.width() - dock_w) * 0.5).round();
-                let y = 20.0_f32;
-                (x, y, Pos2::new(x + dock_w * 0.5, -10.0))
-            }
-            DockPosition::BottomLeft => {
-                let x = 22.0_f32;
-                let y = (screen.height() - dock_h - 22.0).round();
-                (x, y, Pos2::new(-10.0, y + dock_h * 0.5))
-            }
-            DockPosition::BottomRight => {
-                let x = (screen.width() - dock_w - 22.0).max(18.0).round();
-                let y = (screen.height() - dock_h - 22.0).round();
-                (x, y, Pos2::new(screen.right() + 10.0, y + dock_h * 0.5))
-            }
-        }
-    };
-    let dock_rect = Rect::from_min_size(Pos2::new(dock_x, dock_y), Vec2::new(dock_w, dock_h));
-    let hovering_dock_zone = ptr_pos.is_some_and(|p| dock_rect.expand(24.0).contains(p));
-    // In compact portrait OR short landscape mobile mode, yield the bottom dock whenever the drawer is open!
-    // On touch devices (Android / compact mobile), give a generous 6.0s idle window before auto-fade
-    // so controls never vanish mid-operation, and wake immediately on any tap.
-    let idle_timeout = if cfg!(target_os = "android") || is_compact || is_short_landscape {
-        6.0
-    } else {
-        3.2
-    };
-    let keep_awake = if (is_compact || is_short_landscape) && hud.drawer_open {
-        false
-    } else if hud.fullscreen {
-        // A paused song or a parked pointer should not pin controls over the cover.
-        !fullscreen_idle
-    } else {
-        hud.drawer_open
-            || !active_playing
-            || hovering_dock_zone
-            || hud.last_interaction.elapsed().as_secs_f32() < idle_timeout
-    };
-    // Two-phase asymmetric droplet morph for bottom dock:
-    // Snappy wake (0.22s) so glass and UI controls materialize together; smooth retreat (0.42s).
-    if keep_awake {
-        hud.hud_alpha = (hud.hud_alpha + dt_clamped / 0.22).min(1.0);
-    } else {
-        hud.hud_alpha = (hud.hud_alpha - dt_clamped / 0.42).max(0.0);
-    }
-
-    // Unified Borderless Soft-Rounded Frosted Glass Theme (ZERO harsh wireframe strokes!)
-    // Surfaces are separated purely by soft tonal luminance & generous rounded pill/squircle corners.
+fn apply_theme(ctx: &egui::Context, selection: Color32) {
     let mut visuals = egui::Visuals::dark();
     visuals.window_fill = Color32::from_rgba_unmultiplied(14, 16, 24, 242);
     visuals.window_stroke = Stroke::NONE;
@@ -1224,7 +1296,8 @@ pub fn draw_hud(
 
     visuals.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
     visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(232, 238, 248));
+    visuals.widgets.noninteractive.fg_stroke =
+        Stroke::new(1.0_f32, Color32::from_rgb(232, 238, 248));
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(12);
 
     visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
@@ -1249,19 +1322,31 @@ pub fn draw_hud(
     visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
     visuals.widgets.open.corner_radius = CornerRadius::same(12);
 
-    visuals.selection.bg_fill = accent_col(0.65);
+    visuals.selection.bg_fill = selection;
     visuals.selection.stroke = Stroke::NONE;
     visuals.slider_trailing_fill = true;
     ctx.set_visuals(visuals);
+}
 
-    #[cfg_attr(target_os = "android", allow(unused_mut))]
-    let mut open_files: Option<Vec<PathBuf>> = None;
-    let ha = hud.hud_alpha.clamp(0.0, 1.0);
-    let _ = fps;
-
-    // Subtle auto-fading toast pill positioned dynamically to NEVER overlap dock, drawer, or notch!
+fn draw_toast(
+    ctx: &egui::Context,
+    hud: &HudState,
+    layout: HudLayout,
+    dock_rect: Rect,
+    safe_t: f32,
+    position: DockPosition,
+) {
+    let HudLayout {
+        screen,
+        is_compact,
+        avail_w,
+        ..
+    } = layout;
     if let Some(ref toast) = hud.status_toast {
-        let age = hud.toast_shown_at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+        let age = hud
+            .toast_shown_at
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
         let t_alpha = if age < 0.2 {
             age / 0.2
         } else if age > 3.0 {
@@ -1275,14 +1360,17 @@ pub fn draw_hud(
                 if hud.drawer_open {
                     egui::Area::new(egui::Id::new("arualis_toast_pill"))
                         .order(egui::Order::Tooltip)
-                        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 34.0_f32.max(safe_t + 10.0)))
+                        .anchor(
+                            Align2::CENTER_TOP,
+                            Vec2::new(0.0, 34.0_f32.max(safe_t + 10.0)),
+                        )
                 } else {
                     let y_off = -(screen.height() - dock_rect.top() + 14.0).max(28.0);
                     egui::Area::new(egui::Id::new("arualis_toast_pill"))
                         .order(egui::Order::Tooltip)
                         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, y_off))
                 }
-            } else if scene.config.dock_position == DockPosition::TopCenter {
+            } else if position == DockPosition::TopCenter {
                 let x_off = (avail_w - screen.width()) * 0.5;
                 let y_off = dock_rect.bottom() + 14.0;
                 egui::Area::new(egui::Id::new("arualis_toast_pill"))
@@ -1299,837 +1387,663 @@ pub fn draw_hud(
                     .order(egui::Order::Tooltip)
                     .anchor(Align2::CENTER_BOTTOM, Vec2::new(x_off, y_off))
             };
-            toast_area
-                .interactable(false)
-                .show(ctx, |ui| {
-                    ui.set_max_width(max_toast_w);
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(10, 12, 18, (t_alpha * 220.0) as u8))
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, (t_alpha * 48.0) as u8),
-                        ))
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(egui::Margin::symmetric(14, 6))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(toast)
-                                        .size(11.5)
-                                        .color(Color32::from_rgba_unmultiplied(
-                                            242,
-                                            246,
-                                            254,
-                                            (t_alpha * 240.0) as u8,
-                                        )),
-                                )
-                                .wrap(),
-                            );
-                        });
-                });
-        }
-    }
-
-    // ==================== 2. GPU-FROSTED GLASS CAPSULE DOCK (Two-Phase Droplet Morph) ====================
-    let dock_top_y = if scene.config.dock_position == DockPosition::TopCenter {
-        screen.height() - 18.0
-    } else {
-        dock_rect.top()
-    };
-    if ha > 0.004 {
-        // Phase 1 (0..0.36): frosted droplet emerges from / melts into the nearest screen border
-        // Phase 2 (0.30..1.0): droplet smoothly expands into full capsule / condenses back into droplet
-        let dock_morph = eval_droplet_morph(
-            ha,
-            dock_rect,
-            dock_border_anchor,
-            Vec2::new(56.0, 34.0),
-            26.0,
-        );
-        hud.glass_specs.dock = dock_morph.glass;
-
-        let ha_ui = dock_morph.content_alpha;
-        if ha_ui > 0.02 {
-            let ha = ha_ui;
-            let dock_inner = Rect::from_min_max(
-                Pos2::new(dock_rect.left() + 18.0, dock_rect.top() + 10.0),
-                Pos2::new(dock_rect.right() - 18.0, dock_rect.bottom() - 10.0),
-            );
-
-            egui::Area::new(egui::Id::new("floating_player_dock"))
-                .fixed_pos(dock_rect.min)
-                .default_size(dock_rect.size())
-                .show(ctx, |ui| {
-                    ui.set_clip_rect(dock_rect);
-                    let _ = ui.allocate_exact_size(dock_rect.size(), Sense::hover());
-                    let prepared = ui.allocate_new_ui(
-                        egui::UiBuilder::new().max_rect(dock_inner),
-                        |ui| {
-                            ui.set_clip_rect(dock_inner);
-                            if is_compact {
-                                // === MOBILE / PORTRAIT 3-TIER THUMB-ERGONOMIC DOCK ===
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 7.0;
-
-                                    // Tier 1 (fixed 44px height!): Album Cover + Identity + 3 Quick Vector Icons
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(dock_inner.width(), 44.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.spacing_mut().item_spacing.x = 10.0;
-                                            let (art_r, art_resp) =
-                                                ui.allocate_exact_size(Vec2::splat(42.0), Sense::click());
-                                            let art_resp = art_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                            paint_crossfade_cover(
-                                                ui,
-                                                if art_resp.hovered() { art_r.expand(1.0) } else { art_r },
-                                                11,
-                                                hud.cover_texture.as_ref(),
-                                                hud.prev_cover_texture.as_ref(),
-                                                cover_t,
-                                                ha,
-                                                accent_col(ha),
-                                            );
-                                            if art_resp.clicked() {
-                                                if is_streaming {
-                                                    #[cfg(target_os = "android")]
-                                                    let allow_raise = ha > 0.96
-                                                        && hud.loopback_enabled_at.map_or(true, |t| {
-                                                            t.elapsed().as_secs_f32() > 1.8
-                                                        });
-                                                    #[cfg(not(target_os = "android"))]
-                                                    let allow_raise = true;
-                                                    if allow_raise {
-                                                        streaming.send_command(MprisCommand::Raise);
-                                                        let name = stream_snap
-                                                            .track
-                                                            .as_ref()
-                                                            .map(|t| t.player_name.as_str())
-                                                            .unwrap_or("播放器");
-                                                        hud.status_toast = Some(format!("已唤起 {name}"));
-                                                    }
-                                                } else {
-                                                    hud.toggle_drawer(DrawerTab::Queue);
-                                                }
-                                            } else if art_resp.secondary_clicked() && has_track {
-                                                ctx.copy_text(format!("{title_txt} - {sub_txt}"));
-                                                hud.status_toast = Some("已复制曲目信息".to_string());
-                                            }
-
-                                            let info_w = (dock_inner.width() - 42.0 - 116.0).max(80.0);
-                                            let dock_txt_a = ha * title_t;
-                                            ui.vertical(|ui| {
-                                                ui.set_width(info_w);
-                                                ui.add_space(4.0);
-                                                ui.spacing_mut().item_spacing.y = 2.0;
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&title_txt)
-                                                            .size(13.0)
-                                                            .strong()
-                                                            .color(Color32::from_rgba_unmultiplied(
-                                                                248,
-                                                                250,
-                                                                255,
-                                                                (dock_txt_a * 248.0) as u8,
-                                                            )),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&sub_txt)
-                                                            .size(10.5)
-                                                            .color(Color32::from_rgba_unmultiplied(
-                                                                208,
-                                                                216,
-                                                                232,
-                                                                (dock_txt_a * 155.0) as u8,
-                                                            )),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            });
-
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                if vec_action_icon(ui, ActionIcon::ControlCenter, hud.drawer_open, accent_col(ha), ha).clicked() {
-                                                    hud.drawer_open = !hud.drawer_open;
-                                                    hud.last_interaction = Instant::now();
-                                                }
-                                                let lyr_resp = vec_action_icon(ui, ActionIcon::Lyrics, hud.show_lyrics, accent_col(ha), ha);
-                                                if lyr_resp.clicked() {
-                                                    hud.show_lyrics = !hud.show_lyrics;
-                                                } else if lyr_resp.secondary_clicked() {
-                                                    scene.config.verbatim_lyrics = !scene.config.verbatim_lyrics;
-                                                }
-                                                if vec_action_icon(ui, ActionIcon::StreamWave, is_streaming, accent_col(ha), ha).clicked() {
-                                                    if is_streaming {
-                                                        streaming.disable_loopback();
-                                                        hud.status_toast = Some("已切换至本地文件模式".to_string());
-                                                    } else {
-                                                        audio.lock_control().playing = false;
-                                                        audio.release_output_stream();
-                                                        if let Ok(msg) = streaming.enable_loopback() {
-                                                            scene.config.palette = ColorPalette::CoverAuto;
-                                                            hud.status_toast = Some(msg);
-                                                        }
-                                                    }
-                                                }
-                                            });
-                                        },
-                                    );
-
-                                    // Tier 2: Full-width interactive progress rail (supports BOTH Local & Streaming MPRIS seek!)
-                                    draw_progress_rail(
-                                        ui,
-                                        dock_inner.width(),
-                                        cur_sec,
-                                        total_sec,
-                                        progress,
-                                        is_streaming,
-                                        total_samples,
-                                        &mut hud.scrub_frac,
-                                        audio,
-                                        streaming,
-                                        stream_snap,
-                                        accent_col(ha * 0.96),
-                                        ha,
-                                    );
-
-                                    // Tier 3: Centered thumb-friendly transport controls
-                                    ui.horizontal(|ui| {
-                                        let pad = ((dock_inner.width() - 134.0) * 0.5).max(0.0).round();
-                                        ui.add_space(pad);
-                                        ui.spacing_mut().item_spacing.x = 18.0;
-                                        if vec_transport_btn(ui, TransportIcon::Prev, 30.0, false, ha).clicked() {
-                                            if is_streaming {
-                                                streaming.send_command(MprisCommand::Previous);
-                                            } else {
-                                                audio.switch_track(-1);
-                                            }
-                                        }
-                                        if vec_transport_btn(
-                                            ui,
-                                            if active_playing { TransportIcon::Pause } else { TransportIcon::Play },
-                                            38.0,
-                                            true,
-                                            ha,
-                                        )
-                                        .clicked()
-                                        {
-                                            if is_streaming {
-                                                streaming.send_command(MprisCommand::PlayPause);
-                                            } else {
-                                                audio.lock_control().playing = !playing;
-                                            }
-                                        }
-                                        if vec_transport_btn(ui, TransportIcon::Next, 30.0, false, ha).clicked() {
-                                            if is_streaming {
-                                                streaming.send_command(MprisCommand::Next);
-                                            } else {
-                                                audio.switch_track(1);
-                                            }
-                                        }
-                                    });
-                                });
-                            } else {
-                            ui.horizontal_centered(|ui| {
-                            ui.spacing_mut().item_spacing.x = 14.0;
-
-                            // --- LEFT: 48×48 Interactive Album Cover (click raises media source; right-click copies info!) ---
-                            let (art_r, art_resp) =
-                                ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
-                            let art_resp = art_resp
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(if is_streaming {
-                                    "左键：唤起媒体播放器\n右键：复制曲目信息"
-                                } else {
-                                    "左键：打开播放队列\n右键：复制曲目信息"
-                                });
-                            let draw_art_r = if art_resp.hovered() {
-                                art_r.expand(1.0)
-                            } else {
-                                art_r
-                            };
-                            paint_crossfade_cover(
-                                ui,
-                                draw_art_r,
-                                13,
-                                hud.cover_texture.as_ref(),
-                                hud.prev_cover_texture.as_ref(),
-                                cover_t,
-                                ha,
-                                accent_col(ha),
-                            );
-                            if art_resp.clicked() {
-                                if is_streaming {
-                                    streaming.send_command(MprisCommand::Raise);
-                                    let name = stream_snap
-                                        .track
-                                        .as_ref()
-                                        .map(|t| t.player_name.as_str())
-                                        .unwrap_or("播放器");
-                                    hud.status_toast = Some(format!("已唤起 {name}"));
-                                } else {
-                                    hud.toggle_drawer(DrawerTab::Queue);
-                                }
-                            } else if art_resp.secondary_clicked() && has_track {
-                                let copy_str = if sub_txt.is_empty() {
-                                    title_txt.clone()
-                                } else {
-                                    format!("{title_txt} - {sub_txt}")
-                                };
-                                ctx.copy_text(copy_str);
-                                hud.status_toast = Some("已复制曲目信息".to_string());
-                            }
-
-                            let info_w = (dock_w * 0.30).clamp(156.0, 224.0).round();
-                            let dock_txt_a = ha * title_t;
-                            ui.vertical(|ui| {
-                                ui.set_width(info_w);
-                                ui.add_space(12.0 + ((1.0 - title_t) * 3.0).round());
-                                ui.spacing_mut().item_spacing.y = 4.0;
-
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&title_txt)
-                                            .size(13.5)
-                                            .strong()
-                                            .color(Color32::from_rgba_unmultiplied(248, 250, 255, (dock_txt_a * 248.0) as u8)),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&sub_txt)
-                                            .size(11.0)
-                                            .color(Color32::from_rgba_unmultiplied(208, 216, 232, (dock_txt_a * 155.0) as u8)),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-
-                            // --- CENTER: Pure Vector Transport + Balanced Dynamic Progress Rail ---
-                            let right_reserve = if is_streaming { 116.0 } else { 180.0 };
-                            let center_w = (dock_w - info_w - right_reserve - 112.0).max(180.0).round();
-                            ui.vertical(|ui| {
-                                ui.set_width(center_w);
-                                ui.add_space(4.0);
-                                ui.spacing_mut().item_spacing.y = 7.0;
-
-                                ui.horizontal(|ui| {
-                                    let pad = ((center_w - 114.0) * 0.5).max(0.0).round();
-                                    ui.add_space(pad);
-                                    ui.spacing_mut().item_spacing.x = 12.0;
-
-                                    if vec_transport_btn(ui, TransportIcon::Prev, 28.0, false, ha)
-                                        .on_hover_text("上一首 (A)")
-                                        .clicked()
-                                    {
-                                        scene.trigger_track_sweep(-1.0);
-                                        if is_streaming {
-                                            streaming.send_command(MprisCommand::Previous);
-                                        } else {
-                                            audio.switch_track(-1);
-                                        }
-                                    }
-                                    if vec_transport_btn(
-                                        ui,
-                                        if active_playing {
-                                            TransportIcon::Pause
-                                        } else {
-                                            TransportIcon::Play
-                                        },
-                                        34.0,
-                                        true,
-                                        ha,
-                                    )
-                                    .on_hover_text("播放 / 暂停 (Space)")
-                                    .clicked()
-                                    {
-                                        if is_streaming {
-                                            streaming.send_command(MprisCommand::PlayPause);
-                                        } else {
-                                            audio.lock_control().playing = !playing;
-                                        }
-                                    }
-                                    if vec_transport_btn(ui, TransportIcon::Next, 28.0, false, ha)
-                                        .on_hover_text("下一首 (D)")
-                                        .clicked()
-                                    {
-                                        scene.trigger_track_sweep(1.0);
-                                        if is_streaming {
-                                            streaming.send_command(MprisCommand::Next);
-                                        } else {
-                                            audio.switch_track(1);
-                                        }
-                                    }
-                                });
-
-                                draw_progress_rail(
-                                    ui,
-                                    center_w,
-                                    cur_sec,
-                                    total_sec,
-                                    progress,
-                                    is_streaming,
-                                    total_samples,
-                                    &mut hud.scrub_frac,
-                                    audio,
-                                    streaming,
-                                    stream_snap,
-                                    accent_col(ha * 0.96),
-                                    ha,
-                                );
-                            });
-
-                            // --- RIGHT: 3 Consolidated Borderless Pure-Vector Icons ---
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-
-                            // Unified Control Center (Queue + Studio/DSP consolidated!)
-                            if vec_action_icon(ui, ActionIcon::ControlCenter, hud.drawer_open, accent_col(ha), ha)
-                                .on_hover_text("控制中心：播放队列 · 声学与视觉 (P / M)")
-                                .clicked()
-                            {
-                                hud.drawer_open = !hud.drawer_open;
-                                hud.last_interaction = Instant::now();
-                            }
-
-                            let lyr_resp = vec_action_icon(
-                                ui,
-                                ActionIcon::Lyrics,
-                                hud.show_lyrics,
-                                accent_col(ha),
-                                ha,
-                            )
-                            .on_hover_text(if scene.config.verbatim_lyrics {
-                                "左键：显示/隐藏歌词\n右键：切换逐字扫光 (当前：开启)"
-                            } else {
-                                "左键：显示/隐藏歌词\n右键：切换逐字扫光 (当前：关闭)"
-                            });
-                            if lyr_resp.clicked() {
-                                hud.show_lyrics = !hud.show_lyrics;
-                            } else if lyr_resp.secondary_clicked() {
-                                scene.config.verbatim_lyrics = !scene.config.verbatim_lyrics;
-                                hud.status_toast = Some(if scene.config.verbatim_lyrics {
-                                    "逐字扫光已开启".to_string()
-                                } else {
-                                    "已切换为纯净整行歌词".to_string()
-                                });
-                            }
-
-                            if vec_action_icon(ui, ActionIcon::StreamWave, is_streaming, accent_col(ha), ha)
-                                .on_hover_text(if is_streaming {
-                                    "当前：系统流媒体监听（点击切换本地模式）"
-                                } else {
-                                    "当前：本地音频模式（点击开启流媒体监听）"
-                                })
-                                .clicked()
-                            {
-                                if is_streaming {
-                                    streaming.disable_loopback();
-                                    hud.status_toast = Some("已切换至本地文件模式".to_string());
-                                } else {
-                                    audio.lock_control().playing = false;
-                                    audio.release_output_stream();
-                                    match streaming.enable_loopback() {
-                                        Ok(msg) => {
-                                            scene.config.palette = ColorPalette::CoverAuto;
-                                            hud.status_toast = Some(msg);
-                                            scene.trigger_sonar_pulse();
-                                            #[cfg(target_os = "android")]
-                                            {
-                                                hud.loopback_enabled_at = Some(Instant::now());
-                                            }
-                                        }
-                                        Err(e) => {
-                                            hud.status_toast = Some(format!("监听失败: {e}"))
-                                        }
-                                    }
-                                }
-                            }
-
-                            if !is_streaming {
-                                ui.spacing_mut().slider_width = 50.0;
-                                ui.add(
-                                    egui::Slider::new(&mut volume, 0.0..=1.2)
-                                        .show_value(false)
-                                        .trailing_fill(true),
-                                );
-                                audio.lock_control().volume = volume;
-                            }
-                        });
-                            });
-                            }
-                        },
-                    );
-                    let _ = prepared;
-                });
-        }
-    }
-
-    // ==================== 3. CONSOLIDATED FLOATING FROSTED-GLASS CONTROL CENTER (`[P]` / `[M]`) ====================
-    // Snappy interruptible UI curves: gliding segmented-tab pill & sub-page entrance slide
-    let tab_target = if hud.drawer_tab == DrawerTab::Studio { 1.0_f32 } else { 0.0_f32 };
-    let tab_k = 1.0 - (-dt_clamped * 18.0).exp();
-    hud.tab_slide += (tab_target - hud.tab_slide) * tab_k;
-    if (hud.tab_slide - tab_target).abs() < 0.004 {
-        hud.tab_slide = tab_target;
-    }
-    if hud.settings_page != hud.last_settings_page {
-        hud.page_dir = if hud.settings_page == SettingsPage::Root { -1.0 } else { 1.0 };
-        hud.page_anim = 0.0;
-        hud.last_settings_page = hud.settings_page;
-    }
-    if hud.page_anim < 1.0 {
-        hud.page_anim = (hud.page_anim + dt_clamped / 0.18).min(1.0);
-    }
-
-    if da > 0.004 {
-        let (drawer_rect, drawer_border_anchor, drawer_droplet_sz, drawer_radius) = if is_compact {
-            // Mobile iOS-style Floating Bottom Sheet emerging from bottom screen edge!
-            let bot_pad = 12.0_f32.max(safe_b + 6.0);
-            let top_pad = 20.0_f32.max(safe_t + 12.0);
-            let sheet_h = (screen.height() * 0.64)
-                .clamp(280.0, 560.0)
-                .min((screen.height() - top_pad - bot_pad).max(220.0))
-                .round();
-            let sheet_x = ((screen.width() - drawer_w) * 0.5).round();
-            let sheet_y = (screen.height() - sheet_h - bot_pad).max(top_pad).round();
-            let r = Rect::from_min_size(Pos2::new(sheet_x, sheet_y), Vec2::new(drawer_w, sheet_h));
-            (r, Pos2::new(r.center().x, screen.bottom() + 10.0), Vec2::new(64.0, 36.0), 28.0_f32)
-        } else if is_short_landscape {
-            // Mobile landscape: full-height right-side Floating Control Center (bottom dock yields cleanly)
-            let pad_r = 12.0_f32.max(safe_r + 6.0);
-            let pad_t = 12.0_f32.max(safe_t * 0.5 + 6.0);
-            let pad_b = 12.0_f32.max(safe_b * 0.5 + 6.0);
-            let drawer_h = (screen.height() - pad_t - pad_b).max(180.0).round();
-            let drawer_x = (screen.width() - drawer_w - pad_r).max(12.0).round();
-            let r = Rect::from_min_size(Pos2::new(drawer_x, pad_t), Vec2::new(drawer_w, drawer_h));
-            (r, Pos2::new(screen.right() + 10.0, r.center().y), Vec2::new(32.0, 60.0), 22.0_f32)
-        } else {
-            let top_bound = if scene.config.dock_position == DockPosition::TopCenter {
-                dock_rect.bottom() + 18.0
-            } else {
-                18.0
-            };
-            let bot_bound = dock_top_y - 16.0;
-            let max_drawer_h = (bot_bound - top_bound).max(160.0).round();
-            let min_drawer_h = 280.0_f32.min(max_drawer_h);
-            let target_ratio = if screen.height() < 520.0 { 0.88 } else { 0.62 };
-            let drawer_h = (screen.height() * target_ratio)
-                .clamp(min_drawer_h, max_drawer_h)
-                .round();
-            let drawer_x = (screen.width() - drawer_w - 18.0).max(12.0).round();
-            let drawer_y = (top_bound + ((bot_bound - top_bound) - drawer_h) * 0.5)
-                .max(top_bound)
-                .round();
-            let r = Rect::from_min_size(Pos2::new(drawer_x, drawer_y), Vec2::new(drawer_w, drawer_h));
-            (r, Pos2::new(screen.right() + 10.0, r.center().y), Vec2::new(38.0, 56.0), 26.0_f32)
-        };
-
-        // Consistent two-phase droplet morph emerging from / melting into the screen border!
-        let drawer_morph = eval_droplet_morph(
-            da,
-            drawer_rect,
-            drawer_border_anchor,
-            drawer_droplet_sz,
-            drawer_radius,
-        );
-        hud.glass_specs.drawer = drawer_morph.glass;
-
-        let da_ui = drawer_morph.content_alpha;
-        if da_ui > 0.02 {
-            let da = da_ui;
-            let drawer_inner = drawer_rect.shrink(16.0);
-
-            egui::Area::new(egui::Id::new("arualis_floating_control_center"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(drawer_rect.min)
-                .default_size(drawer_rect.size())
-                .show(ctx, |ui| {
-                    ui.set_clip_rect(drawer_rect);
-                    let _ = ui.allocate_exact_size(drawer_rect.size(), Sense::hover());
-                    let prepared = ui.allocate_new_ui(
-                        egui::UiBuilder::new().max_rect(drawer_inner),
-                        |ui| {
-                            ui.set_clip_rect(drawer_inner);
-                            ui.set_opacity(da);
-
-                    // Mobile Bottom-Sheet top grabber pill (click to dismiss!)
-                    if is_compact {
-                        let (bar_r, bar_resp) = ui.allocate_exact_size(
-                            Vec2::new(drawer_inner.width(), 12.0),
-                            Sense::click(),
+            toast_area.interactable(false).show(ctx, |ui| {
+                ui.set_max_width(max_toast_w);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(
+                        10,
+                        12,
+                        18,
+                        (t_alpha * 220.0) as u8,
+                    ))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (t_alpha * 48.0) as u8),
+                    ))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(14, 6))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(toast).size(11.5).color(
+                                Color32::from_rgba_unmultiplied(
+                                    242,
+                                    246,
+                                    254,
+                                    (t_alpha * 240.0) as u8,
+                                ),
+                            ))
+                            .wrap(),
                         );
-                        let pill = Rect::from_center_size(bar_r.center(), Vec2::new(38.0, 4.0));
-                        ui.painter().rect_filled(
-                            pill,
-                            CornerRadius::same(2),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, (da * 68.0) as u8),
-                        );
-                        if bar_resp.clicked() {
-                            hud.drawer_open = false;
-                        }
-                        ui.add_space(4.0);
-                    }
-
-                    // Top borderless soft-pill segmented tab bar with smooth gliding indicator + close button
-                    ui.horizontal(|ui| {
-                        let seg_w = 178.0_f32;
-                        let seg_h = 30.0_f32;
-                        let (seg_rect, seg_resp) = ui.allocate_exact_size(Vec2::new(seg_w, seg_h), Sense::click());
-                        let p = ui.painter();
-                        p.rect_filled(
-                            seg_rect,
-                            CornerRadius::same(15),
-                            Color32::from_rgba_unmultiplied(255, 255, 255, (da * 14.0) as u8),
-                        );
-                        // Smooth gliding pearl indicator pill
-                        let half_w = (seg_w - 6.0) * 0.5;
-                        let pill_x = seg_rect.left() + 3.0 + hud.tab_slide * half_w;
-                        let pill_rect = Rect::from_min_size(
-                            Pos2::new(pill_x, seg_rect.top() + 3.0),
-                            Vec2::new(half_w, seg_h - 6.0),
-                        );
-                        p.rect_filled(
-                            pill_rect,
-                            CornerRadius::same(12),
-                            Color32::from_rgba_unmultiplied(244, 247, 255, (da * 246.0) as u8),
-                        );
-
-                        let dark_ink = Color32::from_rgba_unmultiplied(12, 14, 20, (da * 255.0) as u8);
-                        let light_ink = Color32::from_rgba_unmultiplied(220, 228, 244, (da * 210.0) as u8);
-                        let q_col = if hud.tab_slide < 0.5 { dark_ink } else { light_ink };
-                        let s_col = if hud.tab_slide >= 0.5 { dark_ink } else { light_ink };
-                        p.text(
-                            Pos2::new(seg_rect.left() + 3.0 + half_w * 0.5, seg_rect.center().y),
-                            Align2::CENTER_CENTER,
-                            "播放队列",
-                            egui::FontId::new(12.5, FontFamily::Proportional),
-                            q_col,
-                        );
-                        p.text(
-                            Pos2::new(seg_rect.left() + 3.0 + half_w * 1.5, seg_rect.center().y),
-                            Align2::CENTER_CENTER,
-                            "声学与视觉",
-                            egui::FontId::new(12.5, FontFamily::Proportional),
-                            s_col,
-                        );
-                        if seg_resp.clicked() {
-                            if let Some(pos) = seg_resp.interact_pointer_pos() {
-                                hud.drawer_tab = if pos.x < seg_rect.center().x {
-                                    DrawerTab::Queue
-                                } else {
-                                    DrawerTab::Studio
-                                };
-                            }
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if vec_close_btn(ui, da).clicked() {
-                                hud.drawer_open = false;
-                            }
-                        });
                     });
-
-                    ui.add_space(12.0);
-
-                    egui::ScrollArea::vertical()
-                        .max_width(drawer_inner.width())
-                        .max_height((drawer_inner.height() - 48.0).max(120.0))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_max_width(drawer_inner.width() - 8.0);
-                            match hud.drawer_tab {
-                            DrawerTab::Queue => {
-                                // Borderless large-radius source card (HDR-safe dark-tinted fill)
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgba_unmultiplied(108, 116, 136, (da * 22.0) as u8))
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(20))
-                                    .inner_margin(egui::Margin::symmetric(14, 12))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    RichText::new(if is_streaming {
-                                                        "流媒体实时监听"
-                                                    } else {
-                                                        "本地无损引擎"
-                                                    })
-                                                    .size(13.0)
-                                                    .strong()
-                                                    .color(Color32::from_rgba_unmultiplied(248, 250, 255, (da * 250.0) as u8)),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{:.1} kHz · {} 首本地曲目",
-                                                        metrics.sample_rate / 1000.0,
-                                                        playlist_len
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(Color32::from_rgba_unmultiplied(190, 200, 220, (da * 205.0) as u8)),
-                                                );
-                                            });
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                let add_btn = egui::Button::new(
-                                                    RichText::new("+ 导入音频")
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(Color32::from_rgba_unmultiplied(12, 14, 20, (da * 255.0) as u8)),
-                                                )
-                                                .fill(Color32::from_rgba_unmultiplied(242, 246, 255, (da * 238.0) as u8))
-                                                .stroke(Stroke::NONE)
-                                                .corner_radius(CornerRadius::same(13));
-                                                if ui.add(add_btn).clicked() {
-                                                    #[cfg(not(target_os = "android"))]
-                                                    {
-                                                        open_files = rfd::FileDialog::new()
-                                                            .add_filter(
-                                                                "Audio",
-                                                                &["mp3", "flac", "wav", "ogg", "m4a", "aac"],
-                                                            )
-                                                            .pick_files();
-                                                    }
-                                                    #[cfg(target_os = "android")]
-                                                    {
-                                                        crate::android_bridge::request_open_audio_files();
-                                                    }
-                                                }
-                                                if playlist_len > 0 {
-                                                    let clear_btn = egui::Button::new(
-                                                        RichText::new("清空")
-                                                            .size(11.0)
-                                                            .color(Color32::from_rgba_unmultiplied(210, 218, 232, (da * 215.0) as u8)),
-                                                    )
-                                                    .fill(Color32::from_rgba_unmultiplied(112, 120, 140, (da * 36.0) as u8))
-                                                    .stroke(Stroke::NONE)
-                                                    .corner_radius(CornerRadius::same(13));
-                                                    if ui.add(clear_btn).clicked() {
-                                                        audio.clear_playlist();
-                                                        hud.status_toast = Some("已清空本地播放队列".into());
-                                                    }
-                                                }
-                                            });
-                                        });
-                                    });
-
-                                ui.add_space(10.0);
-
-                                if playlist_titles.is_empty() {
-                                    ui.add_space(24.0);
-                                    ui.vertical_centered(|ui| {
-                                        #[cfg(target_os = "android")]
-                                        let empty_hint = "点击上方「+ 导入音频」选择本地无损音乐\n或开启系统内录联动正在播放的音乐 App";
-                                        #[cfg(not(target_os = "android"))]
-                                        let empty_hint = "拖入 FLAC / WAV / MP3 到窗口\n或点击上方「+ 导入音频」";
-                                        ui.label(
-                                            RichText::new(empty_hint)
-                                                .size(12.0)
-                                                .color(Color32::from_rgba_unmultiplied(185, 195, 212, (da * 135.0) as u8)),
-                                        );
-                                        #[cfg(target_os = "android")]
-                                        {
-                                            ui.add_space(10.0);
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("扫描本机音乐库（一键导入）")
-                                                            .size(11.5)
-                                                            .strong()
-                                                            .color(Color32::from_rgba_unmultiplied(12, 14, 20, (da * 245.0) as u8)),
-                                                    )
-                                                    .fill(Color32::from_rgba_unmultiplied(238, 244, 255, (da * 235.0) as u8))
-                                                    .stroke(Stroke::NONE)
-                                                    .corner_radius(CornerRadius::same(13)),
-                                                )
-                                                .clicked()
-                                            {
-                                                crate::android_bridge::request_scan_local_music();
-                                            }
-                                        }
-                                    });
-                                } else {
-                                    for (idx, title) in playlist_titles.iter().enumerate() {
-                                        let sel = !is_streaming && idx == current_track;
-                                        let (row_rect, row_resp) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), 34.0),
-                                            Sense::click(),
-                                        );
-                                        let bg = if sel {
-                                            accent_col(da * 0.22)
-                                        } else if row_resp.hovered() {
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, (da * 18.0) as u8)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        };
-                                        ui.painter().rect_filled(row_rect, CornerRadius::same(9), bg);
-                                        if sel {
-                                            let bar = Rect::from_min_size(
-                                                Pos2::new(row_rect.left() + 4.0, row_rect.top() + 8.0),
-                                                Vec2::new(2.5, row_rect.height() - 16.0),
-                                            );
-                                            ui.painter().rect_filled(bar, CornerRadius::same(2), accent_col(da));
-                                        }
-                                        let txt_col = if sel {
-                                            Color32::from_rgba_unmultiplied(250, 252, 255, (da * 250.0) as u8)
-                                        } else {
-                                            Color32::from_rgba_unmultiplied(215, 222, 236, (da * 195.0) as u8)
-                                        };
-                                        ui.painter().text(
-                                            Pos2::new(row_rect.left() + 14.0, row_rect.center().y),
-                                            Align2::LEFT_CENTER,
-                                            title,
-                                            egui::FontId::new(12.0, FontFamily::Proportional),
-                                            txt_col,
-                                        );
-                                        if row_resp.clicked() {
-                                            streaming.disable_loopback();
-                                            audio.select_track(idx);
-                                        }
-                                    }
-                                }
-                            }
-                            DrawerTab::Studio => {
-                                let p_t = {
-                                    let u = 1.0 - hud.page_anim.clamp(0.0, 1.0);
-                                    1.0 - u * u * u
-                                };
-                                ui.set_opacity((da_eased * (0.25 + 0.75 * p_t)).clamp(0.0, 1.0));
-                                let indent = ((1.0 - p_t) * 10.0 * hud.page_dir.max(0.0)).round();
-                                if indent > 0.5 {
-                                    ui.add_space(indent * 0.25);
-                                }
-                                inspector::draw_math_inspector(
-                                    ui,
-                                    hud,
-                                    audio,
-                                    scene,
-                                    metrics,
-                                    accent_col(da_eased),
-                                );
-                            }
-                        }
-                        });
-                    },
-                );
-                let _ = prepared;
             });
         }
     }
+}
 
-    if let Some(paths) = open_files {
-        if !paths.is_empty() {
-            streaming.disable_loopback();
-            let (added, err) = audio.enqueue_files(&paths);
-            if added > 0 {
-                hud.status_toast = Some(format!("已加入 {added} 首本地曲目，正在解码播放"));
-            } else if let Some(e) = err {
-                hud.status_toast = Some(format!("加载失败: {e}"));
+fn draw_drawer_header(
+    ui: &mut egui::Ui,
+    hud: &mut HudState,
+    is_compact: bool,
+    width: f32,
+    da: f32,
+) {
+    // Tapping the grab handle dismisses the bottom sheet.
+    if is_compact {
+        let (bar_r, bar_resp) = ui.allocate_exact_size(Vec2::new(width, 12.0), Sense::click());
+        let pill = Rect::from_center_size(bar_r.center(), Vec2::new(38.0, 4.0));
+        ui.painter().rect_filled(
+            pill,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (da * 68.0) as u8),
+        );
+        if bar_resp.clicked() {
+            hud.drawer_open = false;
+        }
+        ui.add_space(4.0);
+    }
+
+    ui.horizontal(|ui| {
+        let seg_h = 30.0_f32;
+        // Share the available row with the tabs and the 26-point close button.
+        let available = width - 26.0 - 3.0 * ui.spacing().item_spacing.x;
+        let mark = (available - 178.0).clamp(26.0, 38.0);
+        let seg_w = (available - mark).min(178.0);
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(mark), Sense::hover());
+        hud.logo.frame.paint(ui, rect, LogoSlot::Drawer, 1.0);
+        response.on_hover_ui(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(160.0), Sense::hover());
+            ui.painter()
+                .rect_filled(rect.expand(5.0), 8, Color32::from_rgb(14, 16, 24));
+            hud.logo.frame.paint(ui, rect, LogoSlot::Preview, 1.0);
+        });
+        let (seg_rect, seg_resp) = ui.allocate_exact_size(Vec2::new(seg_w, seg_h), Sense::click());
+        let p = ui.painter();
+        p.rect_filled(
+            seg_rect,
+            CornerRadius::same(15),
+            Color32::from_rgba_unmultiplied(255, 255, 255, (da * 14.0) as u8),
+        );
+        let half_w = (seg_w - 6.0) * 0.5;
+        let pill_x = seg_rect.left() + 3.0 + hud.tab_slide * half_w;
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(pill_x, seg_rect.top() + 3.0),
+            Vec2::new(half_w, seg_h - 6.0),
+        );
+        p.rect_filled(
+            pill_rect,
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(244, 247, 255, (da * 246.0) as u8),
+        );
+
+        let dark_ink = Color32::from_rgba_unmultiplied(12, 14, 20, (da * 255.0) as u8);
+        let light_ink = Color32::from_rgba_unmultiplied(220, 228, 244, (da * 210.0) as u8);
+        let q_col = if hud.tab_slide < 0.5 {
+            dark_ink
+        } else {
+            light_ink
+        };
+        let s_col = if hud.tab_slide >= 0.5 {
+            dark_ink
+        } else {
+            light_ink
+        };
+        p.text(
+            Pos2::new(seg_rect.left() + 3.0 + half_w * 0.5, seg_rect.center().y),
+            Align2::CENTER_CENTER,
+            "播放队列",
+            egui::FontId::new(12.5, FontFamily::Proportional),
+            q_col,
+        );
+        p.text(
+            Pos2::new(seg_rect.left() + 3.0 + half_w * 1.5, seg_rect.center().y),
+            Align2::CENTER_CENTER,
+            "声学与视觉",
+            egui::FontId::new(12.5, FontFamily::Proportional),
+            s_col,
+        );
+        if seg_resp.clicked() {
+            if let Some(pos) = seg_resp.interact_pointer_pos() {
+                hud.drawer_tab = if pos.x < seg_rect.center().x {
+                    DrawerTab::Queue
+                } else {
+                    DrawerTab::Studio
+                };
             }
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if vec_close_btn(ui, da).clicked() {
+                hud.drawer_open = false;
+            }
+        });
+    });
+
+    ui.add_space(12.0);
+}
+
+struct NowPlaying<'a> {
+    playback: &'a PlaybackSnapshot,
+    snapshot: &'a StreamingSnapshot,
+    timeline: &'a crate::PlaybackTimeline,
+    streaming: bool,
+    playing: bool,
+    title: &'a str,
+    artist: &'a str,
+    subtitle: String,
+    has_track: bool,
+}
+
+impl<'a> NowPlaying<'a> {
+    fn new(
+        playback: &'a PlaybackSnapshot,
+        snapshot: &'a StreamingSnapshot,
+        timeline: &'a crate::PlaybackTimeline,
+        streaming: &StreamingHub,
+        sample_rate: f32,
+    ) -> Self {
+        let (title, artist, subtitle, has_track, playing) = if streaming.loopback_active {
+            if let Some(track) = &snapshot.track {
+                let (artist, subtitle) = if track.artist.is_empty() {
+                    (
+                        track.player_name.as_str(),
+                        format!("{} · {:.1} kHz", track.player_name, sample_rate / 1000.0),
+                    )
+                } else {
+                    (
+                        track.artist.as_str(),
+                        format!("{} · {}", track.artist, track.player_name),
+                    )
+                };
+                (
+                    track.title.as_str(),
+                    artist,
+                    subtitle,
+                    !track.title.is_empty(),
+                    track.is_playing,
+                )
+            } else {
+                (
+                    "等待播放器",
+                    "",
+                    streaming.loopback_status.clone(),
+                    false,
+                    false,
+                )
+            }
+        } else if !playback.title.is_empty() {
+            let artist = playback.artist.as_str();
+            let source = if artist.is_empty() {
+                "本地无损"
+            } else {
+                artist
+            };
+            let subtitle = format!("{source} · {:.1} kHz", playback.track_sr as f32 / 1000.0);
+            (
+                playback.title.as_str(),
+                artist,
+                subtitle,
+                true,
+                playback.playing,
+            )
+        } else {
+            let hint = if cfg!(target_os = "android") {
+                "点击右侧设置导入音频或开启监听"
+            } else {
+                "拖入音频文件或开启监听"
+            };
+            ("Arualis", "", hint.to_owned(), false, playback.playing)
+        };
+        Self {
+            playback,
+            snapshot,
+            timeline,
+            streaming: streaming.loopback_active,
+            title,
+            artist,
+            subtitle,
+            has_track,
+            playing,
+        }
+    }
+
+    fn open_source(&self, hud: &mut HudState, streaming: &StreamingHub) {
+        if self.streaming {
+            streaming.send_command(MprisCommand::Raise);
+            let name = self
+                .snapshot
+                .track
+                .as_ref()
+                .map(|t| t.player_name.as_str())
+                .unwrap_or("播放器");
+            hud.status_toast = Some(format!("已唤起 {name}"));
+        } else {
+            hud.toggle_drawer(DrawerTab::Queue);
+        }
+    }
+
+    fn copy_info(&self, hud: &mut HudState, ctx: &egui::Context, detail: &str) {
+        if self.has_track {
+            ctx.copy_text(if detail.is_empty() {
+                self.title.to_owned()
+            } else {
+                format!("{} - {detail}", self.title)
+            });
+            hud.status_toast = Some("已复制曲目信息".into());
+        }
+    }
+
+    fn cover_hint(&self) -> &'static str {
+        if self.streaming {
+            "左键：唤起媒体播放器\n右键：复制曲目信息"
+        } else {
+            "左键：打开播放队列\n右键：复制曲目信息"
+        }
+    }
+}
+
+/// Both dock layouts render the same controls from the frame's playback snapshot.
+struct PlayerDock<'a> {
+    track: &'a NowPlaying<'a>,
+    hud: &'a mut HudState,
+    scene: &'a mut VisualizerScene,
+    audio: &'a AudioEngine,
+    streaming: &'a mut StreamingHub,
+    compact: bool,
+    alpha: f32,
+    title_progress: f32,
+    accent: Color32,
+}
+
+impl PlayerDock<'_> {
+    fn show(&mut self, ctx: &egui::Context, rect: Rect) {
+        let inner = rect.shrink2(Vec2::new(18.0, 10.0));
+        egui::Area::new(egui::Id::new("floating_player_dock"))
+            .fixed_pos(rect.min)
+            .default_size(rect.size())
+            .show(ctx, |ui| {
+                ui.set_clip_rect(rect);
+                ui.allocate_exact_size(rect.size(), Sense::hover());
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    ui.set_clip_rect(inner);
+                    if self.compact {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 7.0;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(inner.width(), 44.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    self.identity(ui, (inner.width() - 158.0).max(80.0));
+                                    self.actions(ui);
+                                },
+                            );
+                            self.progress(ui, inner.width());
+                            self.transport(ui, inner.width());
+                        });
+                    } else {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            // Reserve the cover, gaps and action buttons before sizing the
+                            // title so the progress rail stays usable in a narrow window.
+                            let actions_w = if self.track.streaming { 102.0 } else { 158.0 };
+                            let available = inner.width() - 48.0 - 3.0 * 14.0 - actions_w;
+                            let info_w = (rect.width() * 0.30)
+                                .clamp(156.0, 224.0)
+                                .min(available - 146.0)
+                                .round();
+                            self.identity(ui, info_w);
+                            let width = available - info_w;
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                ui.add_space(4.0);
+                                ui.spacing_mut().item_spacing.y = 7.0;
+                                self.transport(ui, width);
+                                self.progress(ui, width);
+                            });
+                            self.actions(ui);
+                        });
+                    }
+                });
+            });
+    }
+
+    fn identity(&mut self, ui: &mut egui::Ui, width: f32) {
+        let (size, radius, spacing, title_size, subtitle_size) = if self.compact {
+            (42.0, 11, 2.0, 13.0, 10.5)
+        } else {
+            (48.0, 13, 4.0, 13.5, 11.0)
+        };
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.track.cover_hint());
+        self.hud.cover.paint(
+            ui,
+            if response.hovered() {
+                rect.expand(1.0)
+            } else {
+                rect
+            },
+            radius,
+            cover::Placement::Dock,
+            self.alpha,
+        );
+        if response.clicked() {
+            // Ignore accidental taps while returning from an Android capture permission dialog.
+            #[cfg(target_os = "android")]
+            let allow_open = !self.compact
+                || !self.track.streaming
+                || (self.alpha > 0.96
+                    && self
+                        .hud
+                        .loopback_enabled_at
+                        .is_none_or(|t| t.elapsed().as_secs_f32() > 1.8));
+            #[cfg(not(target_os = "android"))]
+            let allow_open = true;
+            if allow_open {
+                self.track.open_source(self.hud, self.streaming);
+            }
+        } else if response.secondary_clicked() {
+            self.track
+                .copy_info(self.hud, ui.ctx(), &self.track.subtitle);
+        }
+        let alpha = self.alpha * self.title_progress;
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            ui.add_space(if self.compact {
+                4.0
+            } else {
+                12.0 + ((1.0 - self.title_progress) * 3.0).round()
+            });
+            ui.spacing_mut().item_spacing.y = spacing;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(self.track.title)
+                        .size(title_size)
+                        .strong()
+                        .color(Color32::from_rgba_unmultiplied(
+                            248,
+                            250,
+                            255,
+                            (alpha * 248.0) as u8,
+                        )),
+                )
+                .truncate(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&self.track.subtitle)
+                        .size(subtitle_size)
+                        .color(Color32::from_rgba_unmultiplied(
+                            208,
+                            216,
+                            232,
+                            (alpha * 155.0) as u8,
+                        )),
+                )
+                .truncate(),
+            );
+        });
+    }
+
+    fn transport(&mut self, ui: &mut egui::Ui, width: f32) {
+        let (side, center, gap) = if self.compact {
+            (30.0, 38.0, 18.0)
+        } else {
+            (28.0, 34.0, 12.0)
+        };
+        let show_pause = if self.track.streaming {
+            self.track.playing
+        } else {
+            self.track.playback.play_requested
+        };
+        let play_icon = if show_pause {
+            TransportIcon::Pause
+        } else {
+            TransportIcon::Play
+        };
+        ui.horizontal(|ui| {
+            let controls_w = center + 2.0 * (side + gap);
+            ui.add_space(((width - controls_w) * 0.5).max(0.0).round());
+            ui.spacing_mut().item_spacing.x = gap;
+            for (icon, cmd, tooltip) in [
+                (TransportIcon::Prev, MprisCommand::Previous, "上一首 (A)"),
+                (play_icon, MprisCommand::PlayPause, "播放 / 暂停 (Space)"),
+                (TransportIcon::Next, MprisCommand::Next, "下一首 (D)"),
+            ] {
+                let primary = matches!(icon, TransportIcon::Pause | TransportIcon::Play);
+                let size = if primary { center } else { side };
+                if vec_transport_btn(ui, icon, size, primary, self.alpha)
+                    .on_hover_text(tooltip)
+                    .clicked()
+                {
+                    if !self.compact {
+                        match icon {
+                            TransportIcon::Prev => self.scene.trigger_track_sweep(-1.0),
+                            TransportIcon::Next => self.scene.trigger_track_sweep(1.0),
+                            _ => {}
+                        }
+                    }
+                    crate::transport(self.audio, self.streaming, cmd);
+                }
+            }
+        });
+    }
+
+    fn actions(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = if self.compact { 4.0 } else { 6.0 };
+            if vec_action_icon(
+                ui,
+                ActionIcon::ControlCenter,
+                self.hud.drawer_open,
+                self.accent,
+                self.alpha,
+            )
+            .on_hover_text("控制中心：播放队列 · 声学与视觉 (P / M)")
+            .clicked()
+            {
+                self.hud.drawer_open = !self.hud.drawer_open;
+                self.hud.last_interaction = Instant::now();
+            }
+            let lyrics = vec_action_icon(
+                ui,
+                ActionIcon::Lyrics,
+                self.hud.show_lyrics,
+                self.accent,
+                self.alpha,
+            )
+            .on_hover_text(if self.scene.config.verbatim_lyrics {
+                "左键：显示/隐藏歌词\n右键：切换逐字扫光 (当前：开启)"
+            } else {
+                "左键：显示/隐藏歌词\n右键：切换逐字扫光 (当前：关闭)"
+            });
+            if lyrics.clicked() {
+                self.hud.show_lyrics = !self.hud.show_lyrics;
+            } else if lyrics.secondary_clicked() {
+                self.scene.config.verbatim_lyrics = !self.scene.config.verbatim_lyrics;
+                if !self.compact {
+                    self.hud.status_toast = Some(if self.scene.config.verbatim_lyrics {
+                        "逐字扫光已开启".to_string()
+                    } else {
+                        "已切换为纯净整行歌词".to_string()
+                    });
+                }
+            }
+            if vec_action_icon(
+                ui,
+                ActionIcon::StreamWave,
+                self.track.streaming,
+                self.accent,
+                self.alpha,
+            )
+            .on_hover_text(if self.track.streaming {
+                "当前：系统流媒体监听（点击切换本地模式）"
+            } else {
+                "当前：本地音频模式（点击开启流媒体监听）"
+            })
+            .clicked()
+            {
+                toggle_source(
+                    self.audio,
+                    self.streaming,
+                    self.scene,
+                    self.hud,
+                    self.track.playback.playing,
+                );
+            }
+            if !self.compact && !self.track.streaming {
+                ui.spacing_mut().slider_width = 50.0;
+                let mut volume = self.track.playback.volume;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut volume, 0.0..=1.2)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                {
+                    self.audio.lock_control().volume = volume;
+                }
+            }
+        });
+    }
+
+    /// Preview the seek while dragging. Only send a command on click or release.
+    fn progress(&mut self, ui: &mut egui::Ui, total_w: f32) {
+        let cur_sec = self.track.timeline.position.unwrap_or_default();
+        let total_sec = self.track.timeline.duration.unwrap_or_default();
+        let progress = if total_sec > 0.0 {
+            (cur_sec / total_sec) as f32
+        } else {
+            0.0
+        };
+        let scrub_frac = &mut self.hud.scrub_frac;
+        let total_samples = self.track.playback.total_samples;
+        let accent = self.accent.gamma_multiply(0.96);
+        let ha = self.alpha;
+        let display_frac = scrub_frac.unwrap_or(progress).clamp(0.0, 1.0);
+        let display_cur = if let Some(sf) = *scrub_frac {
+            total_sec * sf as f64
+        } else {
+            cur_sec
+        };
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let time_col = Color32::from_rgba_unmultiplied(224, 230, 244, (ha * 190.0) as u8);
+            ui.add_sized(
+                Vec2::new(38.0, 16.0),
+                egui::Label::new(
+                    RichText::new(format_mmss(display_cur))
+                        .size(10.5)
+                        .monospace()
+                        .color(time_col),
+                ),
+            );
+
+            let rail_w = (total_w - 90.0).max(56.0);
+            let (hit_rect, rail_resp) =
+                ui.allocate_exact_size(Vec2::new(rail_w, 16.0), Sense::click_and_drag());
+            let rail_resp = rail_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let rail_active = rail_resp.hovered() || rail_resp.dragged();
+            let rail_h = if rail_active { 4.8_f32 } else { 2.8_f32 };
+            let track_rect =
+                Rect::from_center_size(hit_rect.center(), Vec2::new(hit_rect.width(), rail_h));
+            let cr = CornerRadius::same((rail_h * 0.5).ceil() as u8);
+            ui.painter().rect_filled(
+                track_rect,
+                cr,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (ha * 42.0) as u8),
+            );
+            let fill_w = (track_rect.width() * display_frac).clamp(0.0, track_rect.width());
+            if fill_w > 0.5 {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(track_rect.min, Vec2::new(fill_w.max(rail_h), rail_h)),
+                    cr,
+                    accent,
+                );
+            }
+            if rail_active {
+                ui.painter().circle_filled(
+                    Pos2::new(track_rect.left() + fill_w, track_rect.center().y),
+                    4.8,
+                    Color32::from_rgba_unmultiplied(252, 254, 255, (ha * 245.0) as u8),
+                );
+            }
+
+            let ptr_frac = rail_resp.interact_pointer_pos().map(|pos| {
+                ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0)
+            });
+
+            if rail_resp.dragged() {
+                if let Some(f) = ptr_frac {
+                    *scrub_frac = Some(f);
+                }
+            } else if rail_resp.drag_stopped() || rail_resp.clicked() {
+                let commit_frac = scrub_frac.take().or(ptr_frac);
+                if let Some(frac) = commit_frac {
+                    if self.track.streaming {
+                        if let Some(ref tr) = self.track.snapshot.track {
+                            if total_sec > 0.1 {
+                                let target_sec = total_sec * frac as f64;
+                                let pos_us = (target_sec * 1_000_000.0).round() as i64;
+                                let off_us = ((target_sec - cur_sec) * 1_000_000.0).round() as i64;
+                                self.streaming.send_command(MprisCommand::SeekTo {
+                                    track_id: tr.track_id.clone(),
+                                    position_us: pos_us,
+                                    offset_us: off_us,
+                                });
+                            }
+                        }
+                    } else if total_samples > 0 {
+                        let target = (f64::from(frac) * total_samples as f64) as usize;
+                        self.audio.seek_to_sample(target);
+                    }
+                }
+            }
+
+            ui.add_sized(
+                Vec2::new(38.0, 16.0),
+                egui::Label::new(
+                    RichText::new(format_mmss(total_sec))
+                        .size(10.5)
+                        .monospace()
+                        .color(time_col),
+                ),
+            );
+        });
+    }
+}
+
+fn toggle_source(
+    audio: &AudioEngine,
+    streaming: &mut StreamingHub,
+    scene: &mut VisualizerScene,
+    hud: &mut HudState,
+    was_playing: bool,
+) {
+    if streaming.loopback_active {
+        streaming.disable_loopback();
+        hud.status_toast = Some("已切换至本地文件模式".into());
+        return;
+    }
+    audio.suspend_output();
+    match streaming.enable_loopback() {
+        Ok(msg) => {
+            scene.config.palette = ColorPalette::CoverAuto;
+            hud.status_toast = Some(msg);
+            scene.trigger_sonar_pulse();
+            #[cfg(target_os = "android")]
+            {
+                hud.loopback_enabled_at = Some(Instant::now());
+            }
+        }
+        Err(e) => {
+            if was_playing {
+                audio.set_playing(true);
+            }
+            hud.status_toast = Some(format!("监听失败 · {e}"));
         }
     }
 }
@@ -2169,9 +2083,7 @@ struct DropletMorph {
     content_alpha: f32,
 }
 
-/// Synchronized frosted-glass droplet morph:
-/// Glass frame expansion and UI content fade stay tightly coupled (no long empty-glass dead zone
-/// where the glass border is visible while egui controls are invisible / unclickable).
+/// Drive the GPU glass geometry and egui opacity from one transition.
 fn eval_droplet_morph(
     p: f32,
     target_rect: Rect,
@@ -2204,137 +2116,6 @@ fn eval_droplet_morph(
     }
 }
 
-/// Fast strided FNV-1a content hash of cover artwork RGBA bytes so same-album track changes
-/// are recognized accurately without redundant cover crossfade or duplicate color ripples!
-fn hash_cover_rgba(w: usize, h: usize, rgba: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for v in [w as u64, h as u64, rgba.len() as u64] {
-        hash ^= v;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let step = (rgba.len() / 2048).max(1);
-    let mut i = 0usize;
-    while i < rgba.len() {
-        hash ^= rgba[i] as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-        i += step;
-    }
-    hash
-}
-
-/// Unified interactive progress rail supporting BOTH Local Audio AND Streaming MPRIS2 seeking
-/// (live preview while dragging, commits cleanly on release or click without D-Bus spam!).
-#[allow(clippy::too_many_arguments)]
-fn draw_progress_rail(
-    ui: &mut egui::Ui,
-    total_w: f32,
-    cur_sec: f64,
-    total_sec: f64,
-    progress: f32,
-    is_streaming: bool,
-    total_samples: usize,
-    scrub_frac: &mut Option<f32>,
-    audio: &AudioEngine,
-    streaming: &StreamingHub,
-    stream_snap: &StreamingSnapshot,
-    accent: Color32,
-    ha: f32,
-) {
-    let display_frac = scrub_frac.unwrap_or(progress).clamp(0.0, 1.0);
-    let display_cur = if let Some(sf) = *scrub_frac {
-        total_sec * sf as f64
-    } else {
-        cur_sec
-    };
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let time_col = Color32::from_rgba_unmultiplied(224, 230, 244, (ha * 190.0) as u8);
-        ui.add_sized(
-            Vec2::new(38.0, 16.0),
-            egui::Label::new(
-                RichText::new(format_mmss(display_cur))
-                    .size(10.5)
-                    .monospace()
-                    .color(time_col),
-            ),
-        );
-
-        let rail_w = (total_w - 90.0).max(56.0);
-        let (hit_rect, rail_resp) =
-            ui.allocate_exact_size(Vec2::new(rail_w, 16.0), Sense::click_and_drag());
-        let rail_resp = rail_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        let rail_active = rail_resp.hovered() || rail_resp.dragged();
-        let rail_h = if rail_active { 4.8_f32 } else { 2.8_f32 };
-        let track_rect = Rect::from_center_size(
-            hit_rect.center(),
-            Vec2::new(hit_rect.width(), rail_h),
-        );
-        let cr = CornerRadius::same((rail_h * 0.5).ceil() as u8);
-        ui.painter().rect_filled(
-            track_rect,
-            cr,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (ha * 42.0) as u8),
-        );
-        let fill_w = (track_rect.width() * display_frac).clamp(0.0, track_rect.width());
-        if fill_w > 0.5 {
-            ui.painter().rect_filled(
-                Rect::from_min_size(track_rect.min, Vec2::new(fill_w.max(rail_h), rail_h)),
-                cr,
-                accent,
-            );
-        }
-        if rail_active {
-            ui.painter().circle_filled(
-                Pos2::new(track_rect.left() + fill_w, track_rect.center().y),
-                4.8,
-                Color32::from_rgba_unmultiplied(252, 254, 255, (ha * 245.0) as u8),
-            );
-        }
-
-        let ptr_frac = rail_resp.interact_pointer_pos().map(|pos| {
-            ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0)
-        });
-
-        if rail_resp.dragged() {
-            if let Some(f) = ptr_frac {
-                *scrub_frac = Some(f);
-            }
-        } else if rail_resp.drag_stopped() || rail_resp.clicked() {
-            let commit_frac = scrub_frac.take().or(ptr_frac);
-            if let Some(frac) = commit_frac {
-                if is_streaming {
-                    if let Some(ref tr) = stream_snap.track {
-                        if tr.length_sec > 0.1 {
-                            let target_sec = tr.length_sec * frac as f64;
-                            let pos_us = (target_sec * 1_000_000.0).round() as i64;
-                            let off_us = ((target_sec - cur_sec) * 1_000_000.0).round() as i64;
-                            streaming.send_command(MprisCommand::SeekTo {
-                                track_id: tr.track_id.clone(),
-                                position_us: pos_us,
-                                offset_us: off_us,
-                            });
-                        }
-                    }
-                } else if total_samples > 0 {
-                    let target = (frac * total_samples as f32) as usize;
-                    audio.seek_to_sample(target);
-                }
-            }
-        }
-
-        ui.add_sized(
-            Vec2::new(38.0, 16.0),
-            egui::Label::new(
-                RichText::new(format_mmss(total_sec))
-                    .size(10.5)
-                    .monospace()
-                    .color(time_col),
-            ),
-        );
-    });
-}
-
 fn format_mmss(sec: f64) -> String {
     let s = sec.max(0.0) as u64;
     format!("{:02}:{:02}", s / 60, s % 60)
@@ -2348,7 +2129,6 @@ enum TransportIcon {
     Next,
 }
 
-/// Crisp pure-vector Apple-style transport controls (zero ugly Unicode emojis!).
 fn vec_transport_btn(
     ui: &mut egui::Ui,
     icon: TransportIcon,
@@ -2365,7 +2145,11 @@ fn vec_transport_btn(
     if primary {
         let r = size * 0.5 * if pressed { 0.93 } else { 1.0 };
         let bg_a = if hovered { 235.0 } else { 215.0 };
-        p.circle_filled(c, r, Color32::from_rgba_unmultiplied(248, 250, 255, (alpha * bg_a) as u8));
+        p.circle_filled(
+            c,
+            r,
+            Color32::from_rgba_unmultiplied(248, 250, 255, (alpha * bg_a) as u8),
+        );
     } else if hovered {
         p.circle_filled(
             c,
@@ -2377,7 +2161,12 @@ fn vec_transport_btn(
     let fg = if primary {
         Color32::from_rgba_unmultiplied(12, 14, 20, (alpha * 245.0) as u8)
     } else {
-        Color32::from_rgba_unmultiplied(240, 244, 252, (alpha * if hovered { 250.0 } else { 195.0 }) as u8)
+        Color32::from_rgba_unmultiplied(
+            240,
+            244,
+            252,
+            (alpha * if hovered { 250.0 } else { 195.0 }) as u8,
+        )
     };
 
     match icon {
@@ -2410,7 +2199,6 @@ fn vec_transport_btn(
             );
         }
         TransportIcon::Prev => {
-            // Crisp bar + left-pointing triangle
             p.rect_filled(
                 Rect::from_center_size(Pos2::new(c.x - 5.4, c.y), Vec2::new(2.0, 10.5)),
                 CornerRadius::same(1),
@@ -2427,7 +2215,6 @@ fn vec_transport_btn(
             ));
         }
         TransportIcon::Next => {
-            // Crisp right-pointing triangle + bar
             p.add(egui::Shape::convex_polygon(
                 vec![
                     Pos2::new(c.x - 5.2, c.y - 5.2),
@@ -2445,59 +2232,6 @@ fn vec_transport_btn(
         }
     }
     resp
-}
-
-/// Pure borderless album sleeve with smooth cubic crossfade transition on track change (ZERO picture-frame borders!).
-#[allow(clippy::too_many_arguments)]
-fn paint_crossfade_cover(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    radius: u8,
-    cur_tex: Option<&egui::TextureHandle>,
-    prev_tex: Option<&egui::TextureHandle>,
-    t_eased: f32,
-    alpha: f32,
-    accent: Color32,
-) {
-    let cr = CornerRadius::same(radius);
-
-    // Outgoing album cover gently dissolving
-    if t_eased < 0.999 {
-        if let Some(prev) = prev_tex {
-            let out_a = ((1.0 - t_eased) * alpha * 255.0).clamp(0.0, 255.0) as u8;
-            if out_a > 2 {
-                let shrink = (t_eased * if radius >= 18 { 6.0 } else { 2.0 }).round();
-                egui::Image::new(prev)
-                    .corner_radius(cr)
-                    .tint(Color32::from_rgba_unmultiplied(255, 255, 255, out_a))
-                    .paint_at(ui, rect.shrink(shrink));
-            }
-        }
-    }
-
-    // Incoming album cover smoothly gliding in
-    if let Some(cur) = cur_tex {
-        let in_a = (t_eased * alpha * 255.0).clamp(0.0, 255.0) as u8;
-        let offset_y = ((1.0 - t_eased) * if radius >= 18 { 5.0 } else { 2.0 }).round();
-        egui::Image::new(cur)
-            .corner_radius(cr)
-            .tint(Color32::from_rgba_unmultiplied(255, 255, 255, in_a))
-            .paint_at(ui, rect.translate(Vec2::new(0.0, offset_y)));
-    } else {
-        let p = ui.painter();
-        p.rect_filled(
-            rect,
-            cr,
-            Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 16.0) as u8),
-        );
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "♪",
-            egui::FontId::new(if radius >= 18 { 56.0 } else { 18.0 }, FontFamily::Proportional),
-            accent,
-        );
-    }
 }
 
 fn vec_close_btn(ui: &mut egui::Ui, alpha: f32) -> egui::Response {
@@ -2520,8 +2254,14 @@ fn vec_close_btn(ui: &mut egui::Ui, alpha: f32) -> egui::Response {
     );
     let st = Stroke::new(1.5_f32, col);
     let r = 4.2;
-    p.line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)], st);
-    p.line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)], st);
+    p.line_segment(
+        [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
+        st,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+        st,
+    );
     resp
 }
 
@@ -2532,7 +2272,6 @@ enum ActionIcon {
     ControlCenter,
 }
 
-/// Minimal borderless SF-Symbol-style vector icon with a 3px luminous active dot underneath.
 fn vec_action_icon(
     ui: &mut egui::Ui,
     kind: ActionIcon,
@@ -2556,42 +2295,75 @@ fn vec_action_icon(
     let col = if active {
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (alpha * 250.0) as u8)
     } else {
-        Color32::from_rgba_unmultiplied(222, 228, 240, (alpha * if hovered { 235.0 } else { 155.0 }) as u8)
+        Color32::from_rgba_unmultiplied(
+            222,
+            228,
+            240,
+            (alpha * if hovered { 235.0 } else { 155.0 }) as u8,
+        )
     };
     let st = Stroke::new(1.5_f32, col);
 
     match kind {
         ActionIcon::StreamWave => {
-            // 3 vertical audio-wave bars (iconic streaming / live signal glyph)
             for (dx, h) in [(-4.2, 6.0), (0.0, 11.0), (4.2, 7.5)] {
                 p.line_segment(
-                    [Pos2::new(c.x + dx, c.y - h * 0.5), Pos2::new(c.x + dx, c.y + h * 0.5)],
+                    [
+                        Pos2::new(c.x + dx, c.y - h * 0.5),
+                        Pos2::new(c.x + dx, c.y + h * 0.5),
+                    ],
                     Stroke::new(1.8_f32, col),
                 );
             }
         }
         ActionIcon::Lyrics => {
-            // Rounded speech-bubble + 2 inner text lines (Apple Music lyrics icon!)
             let r = Rect::from_center_size(c, Vec2::new(13.5, 11.0));
             p.rect_stroke(r, CornerRadius::same(3), st, egui::StrokeKind::Middle);
-            p.line_segment([Pos2::new(c.x - 3.6, c.y - 1.6), Pos2::new(c.x + 3.6, c.y - 1.6)], Stroke::new(1.3_f32, col));
-            p.line_segment([Pos2::new(c.x - 3.6, c.y + 1.8), Pos2::new(c.x + 1.6, c.y + 1.8)], Stroke::new(1.3_f32, col));
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 3.6, c.y - 1.6),
+                    Pos2::new(c.x + 3.6, c.y - 1.6),
+                ],
+                Stroke::new(1.3_f32, col),
+            );
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 3.6, c.y + 1.8),
+                    Pos2::new(c.x + 1.6, c.y + 1.8),
+                ],
+                Stroke::new(1.3_f32, col),
+            );
         }
         ActionIcon::ControlCenter => {
-            // Refined macOS/iOS Control Center dual-capsule slider glyph
-            p.line_segment([Pos2::new(c.x - 6.2, c.y - 3.2), Pos2::new(c.x + 6.2, c.y - 3.2)], Stroke::new(1.4_f32, col));
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 6.2, c.y - 3.2),
+                    Pos2::new(c.x + 6.2, c.y - 3.2),
+                ],
+                Stroke::new(1.4_f32, col),
+            );
             p.circle_filled(Pos2::new(c.x - 2.2, c.y - 3.2), 2.2, col);
-            p.line_segment([Pos2::new(c.x - 6.2, c.y + 3.2), Pos2::new(c.x + 6.2, c.y + 3.2)], Stroke::new(1.4_f32, col));
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 6.2, c.y + 3.2),
+                    Pos2::new(c.x + 6.2, c.y + 3.2),
+                ],
+                Stroke::new(1.4_f32, col),
+            );
             p.circle_filled(Pos2::new(c.x + 2.4, c.y + 3.2), 2.2, col);
         }
     }
 
-    // Subtle 3px luminous active indicator dot underneath (Apple Music style)
     if active {
         p.circle_filled(
             Pos2::new(rect.center().x, rect.bottom() - 2.5),
             1.7,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (alpha * 230.0) as u8),
+            Color32::from_rgba_unmultiplied(
+                accent.r(),
+                accent.g(),
+                accent.b(),
+                (alpha * 230.0) as u8,
+            ),
         );
     }
     resp

@@ -4,15 +4,12 @@ pub mod transfer;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub use resonator::{
-    PrismatonConfig, PrismatonDsp, CANONICAL_SAMPLE_RATE, MAX_BANDS, NUM_BANDS,
-};
+pub use resonator::{PrismatonConfig, PrismatonDsp, CANONICAL_SAMPLE_RATE, MAX_BANDS, NUM_BANDS};
 pub use transfer::{AudioFrameMetrics, BeatDetector, CenterVocalDetector, SpectrumBridge};
 
 /// Ring-buffered visual delay line for `AudioFrameMetrics`.
-/// Delays the 3D photon sea, beat pulses, and camera triggers by the measured audio output
-/// latency (e.g., 180–280 ms for Bluetooth AAC/LDAC) so visuals land in exact sync with what
-/// reaches the user's ears. Zero overhead pass-through when `delay_ms <= 0.5`.
+/// Delay the scene and beat pulses by the configured output latency.
+/// Lyrics and camera cues apply the same offset on the playback timeline.
 pub struct MetricsDelayLine {
     history: VecDeque<(Instant, AudioFrameMetrics)>,
     max_window: Duration,
@@ -75,8 +72,8 @@ impl MetricsDelayLine {
                 if span <= 1e-5 {
                     return *m1;
                 }
-                let frac = (target.saturating_duration_since(t0).as_secs_f32() / span)
-                    .clamp(0.0, 1.0);
+                let frac =
+                    (target.saturating_duration_since(t0).as_secs_f32() / span).clamp(0.0, 1.0);
                 return lerp_metrics(m0, m1, frac);
             }
         }
@@ -98,6 +95,11 @@ fn lerp_metrics(a: &AudioFrameMetrics, b: &AudioFrameMetrics, t: f32) -> AudioFr
     out.beat_strength = a.beat_strength * inv + b.beat_strength * t;
     out.estimated_bpm = a.estimated_bpm * inv + b.estimated_bpm * t;
     out.vocal_presence = a.vocal_presence * inv + b.vocal_presence * t;
+    if let (Some(x), Some(y)) = (a.spectral_motion, b.spectral_motion) {
+        if y >= x {
+            out.spectral_motion = Some(x + (y - x) * t as f64);
+        }
+    }
     out.vocal_onset = a.vocal_onset * inv + b.vocal_onset * t;
     out
 }
@@ -110,8 +112,10 @@ mod tests {
     fn metrics_delay_line_interpolates_bluetooth_latency() {
         let mut line = MetricsDelayLine::new(500);
         let t0 = Instant::now();
-        let mut m1 = AudioFrameMetrics::default();
-        m1.rms = 1.0;
+        let m1 = AudioFrameMetrics {
+            rms: 1.0,
+            ..Default::default()
+        };
 
         // 0 ms pass-through
         let pass = line.push_and_sample(t0, m1, 0.0);
@@ -120,19 +124,13 @@ mod tests {
         // Push 200 ms ramp: rms = t_ms / 200.0
         for step in 0..=20 {
             let t = t0 + Duration::from_millis(step * 10);
-            let mut m = AudioFrameMetrics::default();
-            m.rms = step as f32 / 20.0;
+            let m = AudioFrameMetrics {
+                rms: step as f32 / 20.0,
+                ..Default::default()
+            };
             let _ = line.push_and_sample(t, m, 100.0);
         }
-        let sampled = line.push_and_sample(
-            t0 + Duration::from_millis(200),
-            {
-                let mut m = AudioFrameMetrics::default();
-                m.rms = 1.0;
-                m
-            },
-            100.0,
-        );
+        let sampled = line.push_and_sample(t0 + Duration::from_millis(200), m1, 100.0);
         // At t=200ms with 100ms delay, should read t=100ms -> rms ≈ 0.5
         assert!((sampled.rms - 0.5).abs() < 0.06, "got rms={}", sampled.rms);
     }

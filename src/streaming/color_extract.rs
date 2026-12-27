@@ -5,9 +5,7 @@ use std::time::{Duration, Instant};
 use glam::Vec3;
 use image::imageops::FilterType;
 
-use super::detective::{
-    self, CandidateMeta, PlayerEcosystem, ScriptHint, SourceId, TrackClues,
-};
+use super::detective::{self, CandidateMeta, PlayerEcosystem, ScriptHint, SourceId, TrackClues};
 
 pub const SCAN_GRID_W: usize = 64;
 pub const SCAN_GRID_H: usize = 64;
@@ -191,7 +189,11 @@ struct NcmCoverAlbum {
 
 /// Backward-compatible wrapper using Detective analysis with default context.
 #[allow(dead_code)]
-pub fn fetch_online_cover(title: &str, artist: &str, album: &str) -> Result<CoverAtmosphere, String> {
+pub fn fetch_online_cover(
+    title: &str,
+    artist: &str,
+    album: &str,
+) -> Result<CoverAtmosphere, String> {
     let clues = TrackClues::analyze(title, artist, album, "", None);
     fetch_online_cover_with_clues(&clues, 0.0)
 }
@@ -241,7 +243,9 @@ pub fn fetch_online_cover_with_clues(
     }
 
     // 2. Apple iTunes Search API (region- & script-ordered storefronts, candidate-scored)
-    if best.as_ref().is_none_or(|(s, _)| *s < HIGH_CONFIDENCE_SCORE)
+    if best
+        .as_ref()
+        .is_none_or(|(s, _)| *s < HIGH_CONFIDENCE_SCORE)
         && detective::source_is_available(SourceId::Itunes)
     {
         for country in clues.ordered_itunes_storefronts() {
@@ -272,7 +276,9 @@ pub fn fetch_online_cover_with_clues(
     }
 
     // 4. Deezer Public API (1000×1000 cover_xl, strong global/EU/JP/KR catalog)
-    if best.as_ref().is_none_or(|(s, _)| *s < HIGH_CONFIDENCE_SCORE)
+    if best
+        .as_ref()
+        .is_none_or(|(s, _)| *s < HIGH_CONFIDENCE_SCORE)
         && detective::source_is_available(SourceId::Deezer)
     {
         if let Some((sc, url)) = search_deezer_cover(&agent, clues, &query_pairs, duration_sec) {
@@ -539,8 +545,8 @@ fn search_netease_cover(
                 },
                 true,
             );
-            let hi_res = if pic.starts_with("http://") {
-                format!("https://{}?param=600y600", &pic[7..])
+            let hi_res = if let Some(rest) = pic.strip_prefix("http://") {
+                format!("https://{rest}?param=600y600")
             } else {
                 format!("{pic}?param=600y600")
             };
@@ -562,7 +568,9 @@ pub fn extract_atmosphere_from_bytes(bytes: &[u8]) -> Result<CoverAtmosphere, St
 
     // High-resolution crisp 512×512 cover artwork (center-cropped square, Lanczos3)
     // so both the 48px dock icon and the 260px+ sky gallery sleeve render Retina-sharp!
-    let thumb = img.resize_to_fill(512, 512, FilterType::Lanczos3).to_rgba8();
+    let thumb = img
+        .resize_to_fill(512, 512, FilterType::Lanczos3)
+        .to_rgba8();
     let thumb_rgba = Some((512usize, 512usize, Arc::new(thumb.into_raw())));
 
     // Downscale to 48×48 for fast perceptual focal-accent & salience detection
@@ -626,22 +634,14 @@ pub fn extract_atmosphere_from_bytes(bytes: &[u8]) -> Result<CoverAtmosphere, St
 
     // Balanced 64×64 area-averaged cover scan grid
     let scan_img = img
-        .resize_exact(
-            SCAN_GRID_W as u32,
-            SCAN_GRID_H as u32,
-            FilterType::Triangle,
-        )
+        .resize_exact(SCAN_GRID_W as u32, SCAN_GRID_H as u32, FilterType::Triangle)
         .to_rgb8();
 
     if total_salience < 1e-4 {
         let mono_base = [0.75, 0.86, 0.98];
         let scan_grid = Arc::new(build_scan_grid(&scan_img, Vec3::from_array(mono_base)));
         return Ok(CoverAtmosphere {
-            stops: [
-                [0.42, 0.56, 0.78],
-                mono_base,
-                [0.98, 0.98, 1.00],
-            ],
+            stops: [[0.42, 0.56, 0.78], mono_base, [0.98, 0.98, 1.00]],
             scan_grid,
             bg_rgba: [0.0004, 0.0006, 0.0012, 1.0],
             mood: extract_visual_mood(&small),
