@@ -10,7 +10,7 @@ JNI_OUT="$ANDROID_DIR/app/src/main/jniLibs"
 mkdir -p "$JNI_OUT/arm64-v8a"
 
 echo "[1/3] Cross-compiling libarualis.so (arm64-v8a, release)..."
-(cd "$ROOT_DIR" && cargo ndk -t arm64-v8a -P 29 -o "$JNI_OUT" build --lib --release)
+(cd "$ROOT_DIR" && cargo ndk -t arm64-v8a -P 29 -o "$JNI_OUT" build --locked --lib --release)
 
 echo "[2/3] Copying libc++_shared.so from NDK..."
 LIBCXX="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"

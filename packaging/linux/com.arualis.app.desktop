@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Arualis
+Comment=Music player and real-time 3D audio visualizer
+Comment[zh_CN]=音乐播放与实时三维音频可视化
+Exec=arualis %F
+Icon=com.arualis.app
+StartupWMClass=com.arualis.app
+Terminal=false
+Categories=AudioVideo;Audio;Player;
